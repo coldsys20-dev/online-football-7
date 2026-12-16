@@ -3,6 +3,7 @@ const http = require('http');
 const path = require('path');
 const crypto = require('crypto');
 const { Server } = require('socket.io');
+const matchManager = require('./server/game/matchManager');
 
 const app = express();
 const server = http.createServer(app);
@@ -68,7 +69,7 @@ function normalizeRoomId(rawInput) {
   return extracted.toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
-// 클라이언트 전송용 안전 데이터 직렬화 (playerToken 등 내부 인증값은 절대 노출하지 않음)
+// 클라이언트 전송용 안전 데이터 직렬화 (room.status는 WAITING | STARTED 유지, 세부 단계는 matchPhase로 분리)
 function serializeRoom(room) {
   const serializePlayer = (player) => {
     if (!player) return null;
@@ -82,11 +83,13 @@ function serializeRoom(room) {
 
   return {
     roomId: room.roomId,
-    status: room.status, // 'WAITING' | 'STARTED'
+    status: room.status,         // 'WAITING' | 'STARTED' (기존 구조 유지)
+    matchPhase: room.matchPhase, // null | 'FIRST_HALF' | 'HALFTIME' | 'SECOND_HALF' | 'PENALTY_SHOOTOUT' | 'FINISHED'
     players: {
       1: serializePlayer(room.players[1]),
       2: serializePlayer(room.players[2])
-    }
+    },
+    match: room.match || null
   };
 }
 
@@ -102,8 +105,9 @@ function removeSocketFromPreviousRooms(socket, currentRoomId) {
         socket.leave(roomId);
         const otherSlot = slot === 1 ? 2 : 1;
         if (room.players[otherSlot]) {
-          room.players[otherSlot].ready = false;
-          room.status = 'WAITING';
+          if (room.status === 'WAITING') {
+            room.players[otherSlot].ready = false;
+          }
           io.to(roomId).emit('room_updated', serializeRoom(room));
           io.to(roomId).emit('opponent_left', { slot });
         } else {
@@ -134,6 +138,8 @@ io.on('connection', (socket) => {
       createdAt: now,
       lastActivityAt: now,
       status: 'WAITING',
+      matchPhase: null,
+      match: null,
       players: {
         1: {
           slot: 1,
@@ -200,7 +206,6 @@ io.on('connection', (socket) => {
           existing.reconnectTimer = null;
         }
 
-        // 이전 소켓이 아직 살아있다면 중복 연결 안내 후 정리
         if (existing.socketId && existing.socketId !== socket.id) {
           const oldSocket = io.sockets.sockets.get(existing.socketId);
           if (oldSocket) {
@@ -291,7 +296,7 @@ io.on('connection', (socket) => {
     io.to(roomId).emit('room_updated', serializeRoom(room));
   });
 
-  // 4. 양쪽 준비 완료 시 경기 시작
+  // 4. 양쪽 준비 완료 시 경기 시작 (room.status = 'STARTED' 유지 + room.matchPhase / room.match 생성)
   socket.on('start_match', ({ roomId: rawRoomId, playerToken }) => {
     const roomId = normalizeRoomId(rawRoomId);
     const room = rooms.get(roomId);
@@ -318,6 +323,8 @@ io.on('connection', (socket) => {
     }
 
     room.status = 'STARTED';
+    room.matchPhase = 'FIRST_HALF';
+    room.match = matchManager.createInitialMatch(roomId);
     room.lastActivityAt = Date.now();
 
     const serialized = serializeRoom(room);
@@ -329,7 +336,7 @@ io.on('connection', (socket) => {
     });
   });
 
-  // 5. 테스트 반복을 위한 대기실 복귀
+  // 5. 대기실 복귀 (사용자가 명시적으로 요청할 때만 초기화)
   socket.on('return_to_lobby', ({ roomId: rawRoomId, playerToken }) => {
     const roomId = normalizeRoomId(rawRoomId);
     const room = rooms.get(roomId);
@@ -340,6 +347,8 @@ io.on('connection', (socket) => {
     if (!requester || requester.token !== playerToken) return;
 
     room.status = 'WAITING';
+    room.matchPhase = null;
+    room.match = null;
     if (room.players[1]) room.players[1].ready = false;
     if (room.players[2]) room.players[2].ready = false;
     room.lastActivityAt = Date.now();
@@ -368,6 +377,8 @@ io.on('connection', (socket) => {
     if (room.players[otherSlot]) {
       room.players[otherSlot].ready = false;
       room.status = 'WAITING';
+      room.matchPhase = null;
+      room.match = null;
       room.lastActivityAt = Date.now();
       io.to(roomId).emit('room_updated', serializeRoom(room));
       io.to(roomId).emit('opponent_left', { slot });
@@ -377,6 +388,7 @@ io.on('connection', (socket) => {
   });
 
   // 7. 브라우저 종료 / 새로고침 / 인터넷 끊김 처리
+  // 경기 시작 후(room.status === 'STARTED')에는 연결이 끊겨도 경기 데이터를 초기화하지 않고 보존
   socket.on('disconnect', () => {
     if (socket.data.superseded) return;
 
@@ -388,18 +400,18 @@ io.on('connection', (socket) => {
     if (!room) return;
 
     const player = room.players[slot];
-    // 이미 새 소켓으로 재접속이 완료된 경우 이전 disconnect 이벤트 무시
     if (!player || player.socketId !== socket.id) return;
 
     player.connected = false;
-    player.ready = false;
     player.disconnectedAt = Date.now();
-    room.status = 'WAITING';
     room.lastActivityAt = Date.now();
 
-    const otherSlot = slot === 1 ? 2 : 1;
-    if (room.players[otherSlot]) {
-      room.players[otherSlot].ready = false;
+    if (room.status === 'WAITING') {
+      player.ready = false;
+      const otherSlot = slot === 1 ? 2 : 1;
+      if (room.players[otherSlot]) {
+        room.players[otherSlot].ready = false;
+      }
     }
 
     io.to(roomId).emit('room_updated', serializeRoom(room));
@@ -408,7 +420,6 @@ io.on('connection', (socket) => {
       graceSeconds: RECONNECT_GRACE_MS / 1000
     });
 
-    // 재접속 유예 타이머: 30초 내 복귀하지 않으면 슬롯 비우기
     player.reconnectTimer = setTimeout(() => {
       const currentRoom = rooms.get(roomId);
       if (!currentRoom) return;
@@ -418,6 +429,7 @@ io.on('connection', (socket) => {
         if (!currentRoom.players[1] && !currentRoom.players[2]) {
           rooms.delete(roomId);
         } else {
+          // 경기 중이었다면 경기 데이터(currentRoom.match)는 초기화하지 않고 보존한 채 상대 이탈만 알림
           io.to(roomId).emit('room_updated', serializeRoom(currentRoom));
           io.to(roomId).emit('opponent_left', { slot });
         }
@@ -426,7 +438,7 @@ io.on('connection', (socket) => {
   });
 });
 
-// 방치된 빈 방 및 만료 방 주기적 정리 (메모리 누수 방지)
+// 방치된 빈 방 및 만료 방 주기적 정리
 setInterval(() => {
   const now = Date.now();
   for (const [roomId, room] of rooms.entries()) {
@@ -445,7 +457,6 @@ setInterval(() => {
   }
 }, 60000);
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, () => {
   console.log(`ONLINE FOOTBALL 7 server running on port ${PORT}`);
 });
-
