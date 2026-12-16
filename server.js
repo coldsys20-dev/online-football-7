@@ -4,6 +4,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { Server } = require('socket.io');
 const matchManager = require('./server/game/matchManager');
+const simulation = require('./server/game/simulation');
 
 const app = express();
 const server = http.createServer(app);
@@ -26,6 +27,7 @@ const ROOM_ID_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 혼동하기 쉬운
 const RECONNECT_GRACE_MS = 30000; // 새로고침/일시적 네트워크 끊김 재접속 유예 시간 (30초)
 const EMPTY_ROOM_TTL_MS = 5 * 60 * 1000; // 전원 이탈 후 방 만료 시간 (5분)
 const MAX_ROOM_AGE_MS = 60 * 60 * 1000; // 최대 방 유지 시간 (60분)
+const TICK_RATE_HZ = 30; // 서버 물리 연산 주기 (초당 30회)
 
 // 메모리 기반 경기방 저장소 (Map<roomId, RoomState>)
 const rooms = new Map();
@@ -45,6 +47,13 @@ app.get('/health', (req, res) => {
 app.get('/room/:roomId', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
+
+function createDefaultInputs() {
+  return {
+    1: { moveX: 0, moveY: 0, sprint: false, qMod: false, zMod: false, jockey: false },
+    2: { moveX: 0, moveY: 0, sprint: false, qMod: false, zMod: false, jockey: false }
+  };
+}
 
 // 중복되지 않는 고유 방 ID 생성
 function generateUniqueRoomId() {
@@ -69,7 +78,7 @@ function normalizeRoomId(rawInput) {
   return extracted.toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
-// 클라이언트 전송용 안전 데이터 직렬화 (room.status는 WAITING | STARTED 유지, 세부 단계는 matchPhase로 분리)
+// 클라이언트 전송용 안전 데이터 직렬화 (room.status는 WAITING | STARTED 유지)
 function serializeRoom(room) {
   const serializePlayer = (player) => {
     if (!player) return null;
@@ -83,13 +92,45 @@ function serializeRoom(room) {
 
   return {
     roomId: room.roomId,
-    status: room.status,         // 'WAITING' | 'STARTED' (기존 구조 유지)
-    matchPhase: room.matchPhase, // null | 'FIRST_HALF' | 'HALFTIME' | 'SECOND_HALF' | 'PENALTY_SHOOTOUT' | 'FINISHED'
+    status: room.status,
+    matchPhase: room.matchPhase,
     players: {
       1: serializePlayer(room.players[1]),
       2: serializePlayer(room.players[2])
     },
     match: room.match || null
+  };
+}
+
+// 실시간 30Hz 동기화용 경량 스냅샷 생성 (크롬북 네트워크 부하 최소화)
+function serializeMatchSnapshot(room) {
+  const m = room.match;
+  return {
+    matchPhase: room.matchPhase,
+    half: m.half,
+    clockSeconds: Number(m.clockSeconds.toFixed(2)),
+    score: m.score,
+    controlledPlayerIds: m.controlledPlayerIds,
+    bannerText: m.bannerText || null,
+    ball: {
+      x: Number(m.ball.x.toFixed(2)),
+      y: Number(m.ball.y.toFixed(2)),
+      z: Number(m.ball.z.toFixed(2)),
+      vx: Number(m.ball.vx.toFixed(2)),
+      vy: Number(m.ball.vy.toFixed(2)),
+      ownerId: m.ball.ownerId
+    },
+    players: m.players.map((p) => ({
+      id: p.id,
+      slot: p.slot,
+      position: p.position,
+      number: p.number,
+      label: p.label,
+      x: Number(p.x.toFixed(2)),
+      y: Number(p.y.toFixed(2)),
+      facing: Number(p.facing.toFixed(2)),
+      stamina: Math.round(p.stamina)
+    }))
   };
 }
 
@@ -140,6 +181,7 @@ io.on('connection', (socket) => {
       status: 'WAITING',
       matchPhase: null,
       match: null,
+      inputs: createDefaultInputs(),
       players: {
         1: {
           slot: 1,
@@ -296,7 +338,7 @@ io.on('connection', (socket) => {
     io.to(roomId).emit('room_updated', serializeRoom(room));
   });
 
-  // 4. 양쪽 준비 완료 시 경기 시작 (room.status = 'STARTED' 유지 + room.matchPhase / room.match 생성)
+  // 4. 양쪽 준비 완료 시 경기 시작
   socket.on('start_match', ({ roomId: rawRoomId, playerToken }) => {
     const roomId = normalizeRoomId(rawRoomId);
     const room = rooms.get(roomId);
@@ -324,7 +366,9 @@ io.on('connection', (socket) => {
 
     room.status = 'STARTED';
     room.matchPhase = 'FIRST_HALF';
+    room.inputs = createDefaultInputs();
     room.match = matchManager.createInitialMatch(roomId);
+    simulation.resetPositionsForKickoff(room.match, 1);
     room.lastActivityAt = Date.now();
 
     const serialized = serializeRoom(room);
@@ -334,6 +378,41 @@ io.on('connection', (socket) => {
       startedAt: Date.now(),
       room: serialized
     });
+  });
+
+  // 4-1. 실시간 방향키·달리기 입력 수신
+  socket.on('player_input', (payload) => {
+    if (!payload) return;
+    const roomId = socket.data.roomId;
+    const slot = socket.data.slot;
+    if (!roomId || (slot !== 1 && slot !== 2)) return;
+
+    const room = rooms.get(roomId);
+    if (!room || room.status !== 'STARTED' || !room.inputs) return;
+
+    const mx = Number(payload.moveX) || 0;
+    const my = Number(payload.moveY) || 0;
+    room.inputs[slot].moveX = Math.max(-1, Math.min(1, mx));
+    room.inputs[slot].moveY = Math.max(-1, Math.min(1, my));
+    room.inputs[slot].sprint = Boolean(payload.sprint);
+    room.inputs[slot].qMod = Boolean(payload.qMod);
+    room.inputs[slot].zMod = Boolean(payload.zMod);
+    room.inputs[slot].jockey = Boolean(payload.jockey);
+    room.lastActivityAt = Date.now();
+  });
+
+  // 4-2. 패스·슈팅·태클·커서변경 액션 수신
+  socket.on('player_action', (action) => {
+    if (!action) return;
+    const roomId = socket.data.roomId;
+    const slot = socket.data.slot;
+    if (!roomId || (slot !== 1 && slot !== 2)) return;
+
+    const room = rooms.get(roomId);
+    if (!room || room.status !== 'STARTED' || !room.match) return;
+
+    room.lastActivityAt = Date.now();
+    simulation.handlePlayerAction(room.match, slot, action);
   });
 
   // 5. 대기실 복귀 (사용자가 명시적으로 요청할 때만 초기화)
@@ -349,6 +428,7 @@ io.on('connection', (socket) => {
     room.status = 'WAITING';
     room.matchPhase = null;
     room.match = null;
+    room.inputs = createDefaultInputs();
     if (room.players[1]) room.players[1].ready = false;
     if (room.players[2]) room.players[2].ready = false;
     room.lastActivityAt = Date.now();
@@ -369,6 +449,9 @@ io.on('connection', (socket) => {
 
     if (player.reconnectTimer) clearTimeout(player.reconnectTimer);
     room.players[slot] = null;
+    if (room.inputs && room.inputs[slot]) {
+      room.inputs[slot] = { moveX: 0, moveY: 0, sprint: false, qMod: false, zMod: false, jockey: false };
+    }
     socket.leave(roomId);
     socket.data.roomId = null;
     socket.data.slot = null;
@@ -388,7 +471,6 @@ io.on('connection', (socket) => {
   });
 
   // 7. 브라우저 종료 / 새로고침 / 인터넷 끊김 처리
-  // 경기 시작 후(room.status === 'STARTED')에는 연결이 끊겨도 경기 데이터를 초기화하지 않고 보존
   socket.on('disconnect', () => {
     if (socket.data.superseded) return;
 
@@ -405,6 +487,10 @@ io.on('connection', (socket) => {
     player.connected = false;
     player.disconnectedAt = Date.now();
     room.lastActivityAt = Date.now();
+
+    if (room.inputs && room.inputs[slot]) {
+      room.inputs[slot] = { moveX: 0, moveY: 0, sprint: false, qMod: false, zMod: false, jockey: false };
+    }
 
     if (room.status === 'WAITING') {
       player.ready = false;
@@ -429,7 +515,6 @@ io.on('connection', (socket) => {
         if (!currentRoom.players[1] && !currentRoom.players[2]) {
           rooms.delete(roomId);
         } else {
-          // 경기 중이었다면 경기 데이터(currentRoom.match)는 초기화하지 않고 보존한 채 상대 이탈만 알림
           io.to(roomId).emit('room_updated', serializeRoom(currentRoom));
           io.to(roomId).emit('opponent_left', { slot });
         }
@@ -437,6 +522,21 @@ io.on('connection', (socket) => {
     }, RECONNECT_GRACE_MS);
   });
 });
+
+// 30Hz 실시간 경기 물리 시뮬레이션 및 스냅샷 브로드캐스트 루프
+let lastSimTime = Date.now();
+setInterval(() => {
+  const now = Date.now();
+  const dt = Math.min((now - lastSimTime) / 1000, 0.05);
+  lastSimTime = now;
+
+  for (const [roomId, room] of rooms.entries()) {
+    if (room.status === 'STARTED' && room.match) {
+      simulation.stepMatch(room.match, room, dt);
+      io.to(roomId).emit('match_state', serializeMatchSnapshot(room));
+    }
+  }
+}, Math.round(1000 / TICK_RATE_HZ));
 
 // 방치된 빈 방 및 만료 방 주기적 정리
 setInterval(() => {
