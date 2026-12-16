@@ -1,517 +1,563 @@
-// 서버 권위형 7대7 경기 물리 및 조작 시뮬레이션 모듈 (30Hz 틱 기준)
+const express = require('express');
+const http = require('http');
+const path = require('path');
+const crypto = require('crypto');
+const { Server } = require('socket.io');
+const matchManager = require('./server/game/matchManager');
+const simulation = require('./server/game/simulation');
 
-const GRAVITY = 18.0;          // 중력 가속도 (m/s^2)
-const BALL_RADIUS = 0.22;
-const PLAYER_RADIUS = 0.55;
-const CONTROL_DIST = 1.05;     // 공 소유 판정 거리 (m)
+const app = express();
+const server = http.createServer(app);
 
-function clamp(val, min, max) {
-  return val < min ? min : val > max ? max : val;
+// Render 등 리버스 프록시 환경에서 HTTPS 프로토콜을 정확히 인식하도록 설정
+app.set('trust proxy', 1);
+
+const io = new Server(server, {
+  // 크롬북 학교/공용 와이파이 환경에서도 안정적으로 연결되도록 websocket + polling 모두 허용
+  transports: ['websocket', 'polling'],
+  pingInterval: 10000,
+  pingTimeout: 10000
+});
+
+const PORT = process.env.PORT || 3000;
+
+// 방 설정 상수
+const ROOM_ID_LENGTH = 5;
+const ROOM_ID_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 혼동하기 쉬운 0, O, 1, I 제외
+const RECONNECT_GRACE_MS = 30000; // 새로고침/일시적 네트워크 끊김 재접속 유예 시간 (30초)
+const EMPTY_ROOM_TTL_MS = 5 * 60 * 1000; // 전원 이탈 후 방 만료 시간 (5분)
+const MAX_ROOM_AGE_MS = 60 * 60 * 1000; // 최대 방 유지 시간 (60분)
+const TICK_RATE_HZ = 30; // 서버 물리 연산 주기 (초당 30회)
+
+// 메모리 기반 경기방 저장소 (Map<roomId, RoomState>)
+const rooms = new Map();
+
+app.use(express.static(path.join(__dirname, 'public')));
+
+// 서버 상태 및 절전 해제 확인용 헬스 체크 엔드포인트
+app.get('/health', (req, res) => {
+  res.status(200).json({
+    status: 'ok',
+    activeRooms: rooms.size,
+    uptime: Math.floor(process.uptime())
+  });
+});
+
+// 초대 링크(/room/A82K9)로 직접 접속하거나 새로고침해도 웹 앱을 반환
+app.get('/room/:roomId', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+function createDefaultInputs() {
+  return {
+    1: { moveX: 0, moveY: 0, sprint: false, qMod: false, zMod: false, jockey: false },
+    2: { moveX: 0, moveY: 0, sprint: false, qMod: false, zMod: false, jockey: false }
+  };
 }
 
-function getPlayerById(match, id) {
-  if (!id) return null;
-  for (let i = 0; i < match.players.length; i++) {
-    if (match.players[i].id === id) return match.players[i];
-  }
-  return null;
+// 중복되지 않는 고유 방 ID 생성
+function generateUniqueRoomId() {
+  let roomId = '';
+  do {
+    let result = '';
+    const bytes = crypto.randomBytes(ROOM_ID_LENGTH);
+    for (let i = 0; i < ROOM_ID_LENGTH; i++) {
+      result += ROOM_ID_CHARS[bytes[i] % ROOM_ID_CHARS.length];
+    }
+    roomId = result;
+  } while (rooms.has(roomId));
+  return roomId;
 }
 
-// 득점 또는 킥오프 시 14명 선수와 공을 기본 포메이션 위치로 정렬
-function resetPositionsForKickoff(match, kickoffSlot) {
-  const halfSign = match.half === 2 ? -1 : 1;
-
-  for (let i = 0; i < match.players.length; i++) {
-    const p = match.players[i];
-    p.x = p.anchorX * halfSign;
-    p.y = p.anchorY * halfSign;
-    p.vx = 0;
-    p.vy = 0;
-    p.tackleCooldown = 0;
-    p.stunTimer = 0;
-    p.boostTimer = 0;
-    p.facing = (p.slot === 1 ? 0 : Math.PI) + (halfSign === -1 ? Math.PI : 0);
-  }
-
-  match.ball.x = 0;
-  match.ball.y = 0;
-  match.ball.z = 0;
-  match.ball.vx = 0;
-  match.ball.vy = 0;
-  match.ball.vz = 0;
-  match.ball.spin = 0;
-  match.ball.ownerId = null;
-  match.ball.pickupCooldown = 0.25;
-
-  // 킥오프 팀 공격수를 중앙 원 공 위치로 전진 배치
-  const strikerId = kickoffSlot === 1 ? 'H7' : 'A7';
-  const striker = getPlayerById(match, strikerId);
-  if (striker) {
-    striker.x = kickoffSlot === 1 ? -0.8 * halfSign : 0.8 * halfSign;
-    striker.y = 0;
-    match.controlledPlayerIds[kickoffSlot] = striker.id;
-  }
+// 방 ID 정규화 (전체 URL 붙여넣기 또는 소문자 입력 대응)
+function normalizeRoomId(rawInput) {
+  if (!rawInput || typeof rawInput !== 'string') return '';
+  const trimmed = rawInput.trim();
+  const match = trimmed.match(/\/room\/([A-Za-z0-9]+)/i);
+  const extracted = match ? match[1] : trimmed;
+  return extracted.toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
-// 방향 벡터 기준으로 가장 적합한 패스 대상 동료 탐색
-function findBestPassTarget(match, passer, dirX, dirY, isThrough) {
-  let bestTarget = null;
-  let bestScore = -Infinity;
+// 클라이언트 전송용 안전 데이터 직렬화 (room.status는 WAITING | STARTED 유지)
+function serializeRoom(room) {
+  const serializePlayer = (player) => {
+    if (!player) return null;
+    return {
+      slot: player.slot,
+      connected: player.connected,
+      ready: player.ready,
+      reconnecting: !player.connected && player.disconnectedAt !== null
+    };
+  };
 
-  const hasAim = Math.hypot(dirX, dirY) > 0.15;
-  const aimX = hasAim ? dirX : Math.cos(passer.facing);
-  const aimY = hasAim ? dirY : Math.sin(passer.facing);
-  const aimLen = Math.hypot(aimX, aimY) || 1;
-  const nx = aimX / aimLen;
-  const ny = aimY / aimLen;
-
-  for (let i = 0; i < match.players.length; i++) {
-    const mate = match.players[i];
-    if (mate.slot !== passer.slot || mate.id === passer.id) continue;
-
-    const dx = mate.x - passer.x;
-    const dy = mate.y - passer.y;
-    const dist = Math.hypot(dx, dy);
-    if (dist < 2.2 || dist > 42) continue;
-
-    const dot = (dx / dist) * nx + (dy / dist) * ny;
-    if (dot < 0.25) continue; // 전방 75도 이내 동료 우선
-
-    // 스루패스는 조금 더 먼 전방 동료에 가산점 부여
-    const distScore = isThrough
-      ? -Math.abs(dist - 16) * 0.04
-      : -Math.abs(dist - 11) * 0.05;
-    const score = dot * 2.4 + distScore;
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestTarget = mate;
-    }
-  }
-
-  return bestTarget;
+  return {
+    roomId: room.roomId,
+    status: room.status,
+    matchPhase: room.matchPhase,
+    players: {
+      1: serializePlayer(room.players[1]),
+      2: serializePlayer(room.players[2])
+    },
+    match: room.match || null
+  };
 }
 
-// 수비 시 공에 가장 가까운 필드 선수로 커서 전환
-function switchControlledPlayer(match, slot) {
-  const ball = match.ball;
-  const currentId = match.controlledPlayerIds[slot];
-  let bestId = currentId;
-  let bestDist = Infinity;
-
-  for (let i = 0; i < match.players.length; i++) {
-    const p = match.players[i];
-    if (p.slot !== slot || p.position === 'GK') continue;
-    const d = Math.hypot(p.x - ball.x, p.y - ball.y);
-    // 현재 조작 중인 선수와 다른 선수 중 최단 거리 우선
-    const penalty = p.id === currentId ? 2.5 : 0;
-    if (d + penalty < bestDist) {
-      bestDist = d + penalty;
-      bestId = p.id;
-    }
-  }
-
-  match.controlledPlayerIds[slot] = bestId;
+// 실시간 30Hz 동기화용 경량 스냅샷 생성 (크롬북 네트워크 부하 최소화)
+function serializeMatchSnapshot(room) {
+  const m = room.match;
+  return {
+    matchPhase: room.matchPhase,
+    half: m.half,
+    clockSeconds: Number(m.clockSeconds.toFixed(2)),
+    score: m.score,
+    controlledPlayerIds: m.controlledPlayerIds,
+    bannerText: m.bannerText || null,
+    ball: {
+      x: Number(m.ball.x.toFixed(2)),
+      y: Number(m.ball.y.toFixed(2)),
+      z: Number(m.ball.z.toFixed(2)),
+      vx: Number(m.ball.vx.toFixed(2)),
+      vy: Number(m.ball.vy.toFixed(2)),
+      ownerId: m.ball.ownerId
+    },
+    players: m.players.map((p) => ({
+      id: p.id,
+      slot: p.slot,
+      position: p.position,
+      number: p.number,
+      label: p.label,
+      x: Number(p.x.toFixed(2)),
+      y: Number(p.y.toFixed(2)),
+      facing: Number(p.facing.toFixed(2)),
+      stamina: Math.round(p.stamina)
+    }))
+  };
 }
 
-// 패스 / 슈팅 / 태클 / 개인기 액션 실행
-function handlePlayerAction(match, slot, action) {
-  if (!match || !action || match.pauseTimer > 0) return;
-
-  const actor = getPlayerById(match, match.controlledPlayerIds[slot]);
-  if (!actor || (actor.stunTimer || 0) > 0) return;
-
-  const ball = match.ball;
-  const hasBall = ball.ownerId === actor.id;
-  const halfL = match.pitch.length * 0.5;
-  const halfSign = match.half === 2 ? -1 : 1;
-  // 공격 방향 (+1: 오른쪽 골대 공격, -1: 왼쪽 골대 공격)
-  const attackDir = (slot === 1 ? 1 : -1) * halfSign;
-
-  const aimX = Math.hypot(action.dirX, action.dirY) > 0.15 ? action.dirX : Math.cos(actor.facing);
-  const aimY = Math.hypot(action.dirX, action.dirY) > 0.15 ? action.dirY : Math.sin(actor.facing);
-  const aimLen = Math.hypot(aimX, aimY) || 1;
-  const dirX = aimX / aimLen;
-  const dirY = aimY / aimLen;
-  const power = clamp(action.power || 0.5, 0.18, 1.0);
-
-  if (hasBall) {
-    // [공격 상황]
-    if (action.type === 'SKILL') {
-      // Space 개인기: 전방 순간 가속 돌파
-      actor.boostTimer = 0.45;
-      actor.facing = Math.atan2(dirY, dirX);
-      return;
-    }
-
-    const isThrough = action.type === 'PASS_THROUGH';
-    const isLob = action.type === 'PASS_LOB' || (isThrough && action.q);
-
-    if (action.type === 'PASS_SHORT' || isThrough || action.type === 'PASS_LOB') {
-      const target = findBestPassTarget(match, actor, dirX, dirY, isThrough);
-      let kickDirX = dirX;
-      let kickDirY = dirY;
-      let kickSpeed = (action.z ? 18 : 14) + power * 12;
-
-      if (target) {
-        const leadDist = isThrough ? 5.5 + power * 4.0 : 1.2;
-        const tx = target.x + attackDir * leadDist;
-        const ty = target.y + (target.vy || 0) * 0.25;
-        const dx = tx - ball.x;
-        const dy = ty - ball.y;
-        const dist = Math.hypot(dx, dy) || 1;
-        kickDirX = dx / dist;
-        kickDirY = dy / dist;
-        kickSpeed = clamp(dist * 1.15 + (action.z ? 5 : 2), 11, 27);
-
-        // 수신 선수로 조작 커서 자동 전환
-        match.controlledPlayerIds[slot] = target.id;
-      }
-
-      // Q+S(2대1 패스) 시 패스한 선수가 전방으로 침투하도록 부스트 부여
-      if (action.type === 'PASS_SHORT' && action.q) {
-        actor.boostTimer = 1.2;
-      }
-
-      ball.ownerId = null;
-      ball.pickupCooldown = 0.18;
-      ball.vx = kickDirX * kickSpeed;
-      ball.vy = kickDirY * kickSpeed;
-      ball.vz = isLob ? 5.2 + power * 4.2 : 0;
-      ball.spin = 0;
-      actor.facing = Math.atan2(kickDirY, kickDirX);
-      return;
-    }
-
-    if (action.type === 'SHOOT') {
-      // D 슈팅: 상대 골대 방향 + 상하 방향키 조준 결합
-      const targetGoalX = attackDir * halfL;
-      const goalHalfW = match.pitch.goalWidth * 0.44;
-      const targetGoalY = clamp(dirY * goalHalfW * 1.35, -goalHalfW, goalHalfW);
-
-      const dx = targetGoalX - ball.x;
-      const dy = targetGoalY - ball.y;
-      const dist = Math.hypot(dx, dy) || 1;
-
-      const shotSpeed = 20 + power * 15; // 20 ~ 35 m/s
-      ball.ownerId = null;
-      ball.pickupCooldown = 0.2;
-      ball.vx = (dx / dist) * shotSpeed;
-      ball.vy = (dy / dist) * shotSpeed;
-      // 약하게 누르면 땅볼 슛, 길게 누르면 뜨는 강슛
-      ball.vz = power > 0.35 ? (power - 0.25) * 5.8 : 0.4;
-      // Z+D 감아차기 회전 적용
-      ball.spin = action.z ? (targetGoalY >= 0 ? -4.5 : 4.5) : 0;
-      actor.facing = Math.atan2(dy, dx);
-    }
-  } else {
-    // [수비 / 무소유 상황]
-    if (action.type === 'PASS_SHORT') {
-      // S 키: 공에 가장 가까운 선수로 커서 변경
-      switchControlledPlayer(match, slot);
-      return;
-    }
-
-    if (action.type === 'SHOOT' || action.type === 'PASS_LOB') {
-      // D(스탠딩 태클) 또는 A(슬라이딩 태클)
-      if ((actor.tackleCooldown || 0) > 0) return;
-
-      const isSlide = action.type === 'PASS_LOB';
-      const reach = isSlide ? 1.85 : 1.35;
-      const lungeSpeed = isSlide ? 11.5 : 8.5;
-
-      actor.tackleCooldown = isSlide ? 1.1 : 0.65;
-      actor.vx = dirX * lungeSpeed;
-      actor.vy = dirY * lungeSpeed;
-      actor.facing = Math.atan2(dirY, dirX);
-
-      const distToBall = Math.hypot(ball.x - actor.x, ball.y - actor.y);
-      if (distToBall <= reach && ball.z < 1.2) {
-        const prevOwner = getPlayerById(match, ball.ownerId);
-        if (prevOwner && prevOwner.slot !== slot) {
-          prevOwner.stunTimer = isSlide ? 0.65 : 0.4;
-        }
-        ball.ownerId = actor.id;
-        ball.vx = 0;
-        ball.vy = 0;
-        ball.vz = 0;
-        ball.spin = 0;
-      }
-    }
-  }
-}
-
-// 매 틱(dt초) 전체 선수 및 공 물리 업데이트
-function stepMatch(match, room, dt) {
-  if (!match || !room || room.status !== 'STARTED') return;
-
-  const pitch = match.pitch;
-  const halfL = pitch.length * 0.5;
-  const halfW = pitch.width * 0.5;
-
-  // 1. 득점/아웃 후 짧은 정지 연출 타이머 처리
-  if (match.pauseTimer > 0) {
-    match.pauseTimer -= dt;
-    if (match.pauseTimer <= 0) {
-      match.pauseTimer = 0;
-      match.bannerText = null;
-      if (match.pendingReset) {
-        const resetInfo = match.pendingReset;
-        match.pendingReset = null;
-        if (resetInfo.type === 'KICKOFF') {
-          resetPositionsForKickoff(match, resetInfo.slot);
-        } else if (resetInfo.type === 'RESTART') {
-          match.ball.x = resetInfo.x;
-          match.ball.y = resetInfo.y;
-          match.ball.z = 0;
-          match.ball.vx = 0;
-          match.ball.vy = 0;
-          match.ball.vz = 0;
-          match.ball.spin = 0;
-          match.ball.ownerId = null;
-          match.ball.pickupCooldown = 0.1;
-        }
-      }
-    }
-    return;
-  }
-
-  // 2. 경기 시간 및 전·후반 진행 (전반 3분 + 후반 3분)
-  match.clockSeconds += dt;
-  if (match.half === 1 && match.clockSeconds >= match.halfDurationSeconds) {
-    match.half = 2;
-    room.matchPhase = 'SECOND_HALF';
-    match.bannerText = '후반전 시작! 진영이 교대됩니다.';
-    match.pauseTimer = 2.0;
-    match.pendingReset = { type: 'KICKOFF', slot: 2 };
-    return;
-  } else if (match.half === 2 && match.clockSeconds >= match.halfDurationSeconds * 2) {
-    match.clockSeconds = match.halfDurationSeconds * 2;
-    room.matchPhase = 'FINISHED';
-    match.bannerText = `경기 종료! 최종 스코어 ${match.score[1]} : ${match.score[2]}`;
-    match.pauseTimer = 999999;
-    return;
-  }
-
-  const ball = match.ball;
-  if (ball.pickupCooldown > 0) {
-    ball.pickupCooldown = Math.max(0, ball.pickupCooldown - dt);
-  }
-
-  const inputs = room.inputs || {};
-  const halfSign = match.half === 2 ? -1 : 1;
-
-  // 3. 14명 선수 이동 업데이트
-  for (let i = 0; i < match.players.length; i++) {
-    const p = match.players[i];
-    if (p.tackleCooldown > 0) p.tackleCooldown = Math.max(0, p.tackleCooldown - dt);
-    if (p.stunTimer > 0) p.stunTimer = Math.max(0, p.stunTimer - dt);
-    if (p.boostTimer > 0) p.boostTimer = Math.max(0, p.boostTimer - dt);
-
-    const isControlled = match.controlledPlayerIds[p.slot] === p.id;
-    const slotInput = inputs[p.slot] || { moveX: 0, moveY: 0, sprint: false, jockey: false };
-
-    let desiredVx = 0;
-    let desiredVy = 0;
-
-    if ((p.stunTimer || 0) > 0) {
-      desiredVx = 0;
-      desiredVy = 0;
-    } else if (isControlled) {
-      // 직접 조작 선수 이동
-      const moveLen = Math.hypot(slotInput.moveX, slotInput.moveY);
-      if (moveLen > 0.05) {
-        const canSprint = slotInput.sprint && p.stamina > 5;
-        let maxSpeed = 6.6;
-        if (canSprint) {
-          maxSpeed = 8.9;
-          p.stamina = Math.max(0, p.stamina - 14 * dt);
+// 기존 다른 방에 참여 중이었다면 정리
+function removeSocketFromPreviousRooms(socket, currentRoomId) {
+  for (const [roomId, room] of rooms.entries()) {
+    if (roomId === currentRoomId) continue;
+    for (const slot of [1, 2]) {
+      const p = room.players[slot];
+      if (p && p.socketId === socket.id) {
+        if (p.reconnectTimer) clearTimeout(p.reconnectTimer);
+        room.players[slot] = null;
+        socket.leave(roomId);
+        const otherSlot = slot === 1 ? 2 : 1;
+        if (room.players[otherSlot]) {
+          if (room.status === 'WAITING') {
+            room.players[otherSlot].ready = false;
+          }
+          io.to(roomId).emit('room_updated', serializeRoom(room));
+          io.to(roomId).emit('opponent_left', { slot });
         } else {
-          p.stamina = Math.min(100, p.stamina + 8 * dt);
+          rooms.delete(roomId);
+        }
+      }
+    }
+  }
+}
+
+io.on('connection', (socket) => {
+  // 1. 새로운 경기방 생성
+  socket.on('create_room', ({ playerToken }) => {
+    if (!playerToken || typeof playerToken !== 'string') {
+      socket.emit('room_error', {
+        code: 'INVALID_TOKEN',
+        message: '플레이어 식별 정보를 확인할 수 없습니다. 페이지를 새로고침해 주세요.'
+      });
+      return;
+    }
+
+    removeSocketFromPreviousRooms(socket, null);
+
+    const roomId = generateUniqueRoomId();
+    const now = Date.now();
+    const room = {
+      roomId,
+      createdAt: now,
+      lastActivityAt: now,
+      status: 'WAITING',
+      matchPhase: null,
+      match: null,
+      inputs: createDefaultInputs(),
+      players: {
+        1: {
+          slot: 1,
+          token: playerToken,
+          socketId: socket.id,
+          connected: true,
+          ready: false,
+          disconnectedAt: null,
+          reconnectTimer: null
+        },
+        2: null
+      }
+    };
+
+    rooms.set(roomId, room);
+    socket.join(roomId);
+    socket.data.roomId = roomId;
+    socket.data.slot = 1;
+
+    socket.emit('room_joined', {
+      mySlot: 1,
+      room: serializeRoom(room)
+    });
+  });
+
+  // 2. 초대 링크 또는 방 번호로 입장 (재접속 및 중복 연결 처리 포함)
+  socket.on('join_room', ({ roomId: rawRoomId, playerToken }) => {
+    const roomId = normalizeRoomId(rawRoomId);
+
+    if (!roomId) {
+      socket.emit('room_error', {
+        code: 'INVALID_ROOM_ID',
+        message: '올바른 경기방 번호를 입력해 주세요.'
+      });
+      return;
+    }
+
+    if (!playerToken || typeof playerToken !== 'string') {
+      socket.emit('room_error', {
+        code: 'INVALID_TOKEN',
+        message: '플레이어 식별 정보를 확인할 수 없습니다. 페이지를 새로고침해 주세요.'
+      });
+      return;
+    }
+
+    const room = rooms.get(roomId);
+    if (!room) {
+      socket.emit('room_error', {
+        code: 'ROOM_NOT_FOUND',
+        message: '존재하지 않거나 만료된 경기방입니다.'
+      });
+      return;
+    }
+
+    removeSocketFromPreviousRooms(socket, roomId);
+    room.lastActivityAt = Date.now();
+
+    // Case A: 동일한 playerToken으로 새로고침/재접속 또는 중복 탭 연결한 경우
+    for (const slot of [1, 2]) {
+      const existing = room.players[slot];
+      if (existing && existing.token === playerToken) {
+        if (existing.reconnectTimer) {
+          clearTimeout(existing.reconnectTimer);
+          existing.reconnectTimer = null;
         }
 
-        if ((p.boostTimer || 0) > 0) {
-          maxSpeed *= 1.18;
-        }
-        if (slotInput.jockey) {
-          maxSpeed *= 0.72;
-        }
-        if (ball.ownerId === p.id) {
-          maxSpeed *= 0.93; // 드리블 시 소폭 감속
+        if (existing.socketId && existing.socketId !== socket.id) {
+          const oldSocket = io.sockets.sockets.get(existing.socketId);
+          if (oldSocket) {
+            oldSocket.data.superseded = true;
+            oldSocket.leave(roomId);
+            oldSocket.emit('session_replaced', {
+              message: '다른 브라우저 탭에서 동일한 세션으로 접속하여 현재 탭의 연결이 종료되었습니다.'
+            });
+          }
         }
 
-        desiredVx = (slotInput.moveX / moveLen) * maxSpeed;
-        desiredVy = (slotInput.moveY / moveLen) * maxSpeed;
-        p.facing = Math.atan2(desiredVy, desiredVx);
-      } else {
-        p.stamina = Math.min(100, p.stamina + 11 * dt);
+        const wasDisconnected = !existing.connected;
+        existing.socketId = socket.id;
+        existing.connected = true;
+        existing.disconnectedAt = null;
+
+        socket.join(roomId);
+        socket.data.roomId = roomId;
+        socket.data.slot = slot;
+
+        socket.emit('room_joined', {
+          mySlot: slot,
+          room: serializeRoom(room),
+          reconnected: wasDisconnected
+        });
+
+        io.to(roomId).emit('room_updated', serializeRoom(room));
+        if (wasDisconnected) {
+          socket.to(roomId).emit('opponent_reconnected', { slot });
+        }
+        return;
       }
-    } else if (p.position === 'GK') {
-      // 골키퍼 기본 골문 선상 위치 추적
-      const goalX = (p.slot === 1 ? -halfL + 2.2 : halfL - 2.2) * halfSign;
-      const goalY = clamp(ball.y * 0.55, -match.pitch.goalWidth * 0.42, match.pitch.goalWidth * 0.42);
-      const dx = goalX - p.x;
-      const dy = goalY - p.y;
-      const dist = Math.hypot(dx, dy);
-      if (dist > 0.25) {
-        const spd = Math.min(5.6, dist * 4.0);
-        desiredVx = (dx / dist) * spd;
-        desiredVy = (dy / dist) * spd;
-      }
-      p.facing = Math.atan2(ball.y - p.y, ball.x - p.x);
-      p.stamina = Math.min(100, p.stamina + 10 * dt);
+    }
+
+    // Case B: 신규 플레이어 입장 (빈 슬롯 확인)
+    let assignedSlot = null;
+    if (room.players[1] === null) {
+      assignedSlot = 1;
+    } else if (room.players[2] === null) {
+      assignedSlot = 2;
+    }
+
+    if (assignedSlot === null) {
+      socket.emit('room_error', {
+        code: 'ROOM_FULL',
+        message: '이미 인원이 가득 찬 경기방입니다. (최대 2명)'
+      });
+      return;
+    }
+
+    room.players[assignedSlot] = {
+      slot: assignedSlot,
+      token: playerToken,
+      socketId: socket.id,
+      connected: true,
+      ready: false,
+      disconnectedAt: null,
+      reconnectTimer: null
+    };
+
+    socket.join(roomId);
+    socket.data.roomId = roomId;
+    socket.data.slot = assignedSlot;
+
+    socket.emit('room_joined', {
+      mySlot: assignedSlot,
+      room: serializeRoom(room),
+      reconnected: false
+    });
+
+    io.to(roomId).emit('room_updated', serializeRoom(room));
+    socket.to(roomId).emit('opponent_joined', { slot: assignedSlot });
+  });
+
+  // 3. 준비 완료 토글
+  socket.on('toggle_ready', ({ roomId: rawRoomId, playerToken }) => {
+    const roomId = normalizeRoomId(rawRoomId);
+    const room = rooms.get(roomId);
+    if (!room || room.status !== 'WAITING') return;
+
+    const slot = socket.data.slot;
+    const player = room.players[slot];
+    if (!player || player.token !== playerToken || !player.connected) return;
+
+    player.ready = !player.ready;
+    room.lastActivityAt = Date.now();
+
+    io.to(roomId).emit('room_updated', serializeRoom(room));
+  });
+
+  // 4. 양쪽 준비 완료 시 경기 시작
+  socket.on('start_match', ({ roomId: rawRoomId, playerToken }) => {
+    const roomId = normalizeRoomId(rawRoomId);
+    const room = rooms.get(roomId);
+    if (!room || room.status !== 'WAITING') return;
+
+    const slot = socket.data.slot;
+    const requester = room.players[slot];
+    if (!requester || requester.token !== playerToken) return;
+
+    const p1 = room.players[1];
+    const p2 = room.players[2];
+
+    const canStart =
+      p1 && p2 &&
+      p1.connected && p2.connected &&
+      p1.ready && p2.ready;
+
+    if (!canStart) {
+      socket.emit('room_error', {
+        code: 'NOT_READY',
+        message: '두 플레이어 모두 접속 및 준비 완료 상태여야 경기를 시작할 수 있습니다.'
+      });
+      return;
+    }
+
+    room.status = 'STARTED';
+    room.matchPhase = 'FIRST_HALF';
+    room.inputs = createDefaultInputs();
+    room.match = matchManager.createInitialMatch(roomId);
+    simulation.resetPositionsForKickoff(room.match, 1);
+    room.lastActivityAt = Date.now();
+
+    const serialized = serializeRoom(room);
+    io.to(roomId).emit('room_updated', serialized);
+    io.to(roomId).emit('match_started', {
+      roomId,
+      startedAt: Date.now(),
+      room: serialized
+    });
+  });
+
+  // 4-1. 실시간 방향키·달리기 입력 수신
+  socket.on('player_input', (payload) => {
+    if (!payload) return;
+    const roomId = socket.data.roomId;
+    const slot = socket.data.slot;
+    if (!roomId || (slot !== 1 && slot !== 2)) return;
+
+    const room = rooms.get(roomId);
+    if (!room || room.status !== 'STARTED' || !room.inputs) return;
+
+    const mx = Number(payload.moveX) || 0;
+    const my = Number(payload.moveY) || 0;
+    room.inputs[slot].moveX = Math.max(-1, Math.min(1, mx));
+    room.inputs[slot].moveY = Math.max(-1, Math.min(1, my));
+    room.inputs[slot].sprint = Boolean(payload.sprint);
+    room.inputs[slot].qMod = Boolean(payload.qMod);
+    room.inputs[slot].zMod = Boolean(payload.zMod);
+    room.inputs[slot].jockey = Boolean(payload.jockey);
+    room.lastActivityAt = Date.now();
+  });
+
+  // 4-2. 패스·슈팅·태클·커서변경 액션 수신
+  socket.on('player_action', (action) => {
+    if (!action) return;
+    const roomId = socket.data.roomId;
+    const slot = socket.data.slot;
+    if (!roomId || (slot !== 1 && slot !== 2)) return;
+
+    const room = rooms.get(roomId);
+    if (!room || room.status !== 'STARTED' || !room.match) return;
+
+    room.lastActivityAt = Date.now();
+    simulation.handlePlayerAction(room.match, slot, action);
+  });
+
+  // 5. 대기실 복귀 (사용자가 명시적으로 요청할 때만 초기화)
+  socket.on('return_to_lobby', ({ roomId: rawRoomId, playerToken }) => {
+    const roomId = normalizeRoomId(rawRoomId);
+    const room = rooms.get(roomId);
+    if (!room) return;
+
+    const slot = socket.data.slot;
+    const requester = room.players[slot];
+    if (!requester || requester.token !== playerToken) return;
+
+    room.status = 'WAITING';
+    room.matchPhase = null;
+    room.match = null;
+    room.inputs = createDefaultInputs();
+    if (room.players[1]) room.players[1].ready = false;
+    if (room.players[2]) room.players[2].ready = false;
+    room.lastActivityAt = Date.now();
+
+    io.to(roomId).emit('returned_to_lobby', serializeRoom(room));
+    io.to(roomId).emit('room_updated', serializeRoom(room));
+  });
+
+  // 6. 명시적 방 나가기
+  socket.on('leave_room', ({ roomId: rawRoomId, playerToken }) => {
+    const roomId = normalizeRoomId(rawRoomId);
+    const room = rooms.get(roomId);
+    if (!room) return;
+
+    const slot = socket.data.slot;
+    const player = room.players[slot];
+    if (!player || player.token !== playerToken) return;
+
+    if (player.reconnectTimer) clearTimeout(player.reconnectTimer);
+    room.players[slot] = null;
+    if (room.inputs && room.inputs[slot]) {
+      room.inputs[slot] = { moveX: 0, moveY: 0, sprint: false, qMod: false, zMod: false, jockey: false };
+    }
+    socket.leave(roomId);
+    socket.data.roomId = null;
+    socket.data.slot = null;
+
+    const otherSlot = slot === 1 ? 2 : 1;
+    if (room.players[otherSlot]) {
+      room.players[otherSlot].ready = false;
+      room.status = 'WAITING';
+      room.matchPhase = null;
+      room.match = null;
+      room.lastActivityAt = Date.now();
+      io.to(roomId).emit('room_updated', serializeRoom(room));
+      io.to(roomId).emit('opponent_left', { slot });
     } else {
-      // 비조작 필드 선수: 공 위치에 맞춰 포메이션 대형 유동적 이동
-      const attackDir = (p.slot === 1 ? 1 : -1) * halfSign;
-      const ballShiftX = clamp(ball.x * 0.32, -11, 11);
-      const ballShiftY = clamp(ball.y * 0.25, -6, 6);
-      const boostForward = (p.boostTimer || 0) > 0 ? attackDir * 7.5 : 0;
+      rooms.delete(roomId);
+    }
+  });
 
-      const targetX = clamp(p.anchorX * halfSign + ballShiftX + boostForward, -halfL + 3, halfL - 3);
-      const targetY = clamp(p.anchorY * halfSign + ballShiftY, -halfW + 2.5, halfW - 2.5);
+  // 7. 브라우저 종료 / 새로고침 / 인터넷 끊김 처리
+  // 경기 시작 후(room.status === 'STARTED')에는 연결이 끊겨도 경기 데이터를 초기화하지 않고 보존
+  socket.on('disconnect', () => {
+    if (socket.data.superseded) return;
 
-      const dx = targetX - p.x;
-      const dy = targetY - p.y;
-      const dist = Math.hypot(dx, dy);
-      if (dist > 0.6) {
-        const spd = (p.boostTimer || 0) > 0 ? 7.6 : Math.min(5.4, dist * 2.2);
-        desiredVx = (dx / dist) * spd;
-        desiredVy = (dy / dist) * spd;
-        p.facing = Math.atan2(desiredVy, desiredVx);
-      } else {
-        p.facing = Math.atan2(ball.y - p.y, ball.x - p.x);
-      }
-      p.stamina = Math.min(100, p.stamina + 10 * dt);
+    const roomId = socket.data.roomId;
+    const slot = socket.data.slot;
+    if (!roomId || !slot) return;
+
+    const room = rooms.get(roomId);
+    if (!room) return;
+
+    const player = room.players[slot];
+    if (!player || player.socketId !== socket.id) return;
+
+    player.connected = false;
+    player.disconnectedAt = Date.now();
+    room.lastActivityAt = Date.now();
+
+    if (room.inputs && room.inputs[slot]) {
+      room.inputs[slot] = { moveX: 0, moveY: 0, sprint: false, qMod: false, zMod: false, jockey: false };
     }
 
-    // 가감속 관성 적용 (태클 돌진 중이 아닐 때 부드럽게 속도 수렴)
-    const accel = (p.tackleCooldown || 0) > 0.45 ? 3.5 : 14.0;
-    const blend = 1 - Math.exp(-accel * dt);
-    p.vx += (desiredVx - p.vx) * blend;
-    p.vy += (desiredVy - p.vy) * blend;
-
-    p.x = clamp(p.x + p.vx * dt, -halfL - 1.5, halfL + 1.5);
-    p.y = clamp(p.y + p.vy * dt, -halfW - 1.5, halfW + 1.5);
-  }
-
-  // 4. 공 물리 및 소유권 처리
-  const owner = getPlayerById(match, ball.ownerId);
-  if (owner) {
-    // 드리블 중: 선수 전방 발밑 위치 유지
-    const dribbleOffset = 0.58;
-    ball.x = owner.x + Math.cos(owner.facing) * dribbleOffset;
-    ball.y = owner.y + Math.sin(owner.facing) * dribbleOffset;
-    ball.z = 0;
-    ball.vx = owner.vx;
-    ball.vy = owner.vy;
-    ball.vz = 0;
-  } else {
-    // 자유 공 이동: 마그누스(감아차기) 회전 + 지면/공기 마찰
-    if (ball.spin) {
-      const speed = Math.hypot(ball.vx, ball.vy);
-      if (speed > 2) {
-        const perpX = -ball.vy / speed;
-        const perpY = ball.vx / speed;
-        ball.vx += perpX * ball.spin * dt;
-        ball.vy += perpY * ball.spin * dt;
+    if (room.status === 'WAITING') {
+      player.ready = false;
+      const otherSlot = slot === 1 ? 2 : 1;
+      if (room.players[otherSlot]) {
+        room.players[otherSlot].ready = false;
       }
-      ball.spin *= Math.exp(-1.4 * dt);
     }
 
-    ball.x += ball.vx * dt;
-    ball.y += ball.vy * dt;
+    io.to(roomId).emit('room_updated', serializeRoom(room));
+    io.to(roomId).emit('opponent_disconnected', {
+      slot,
+      graceSeconds: RECONNECT_GRACE_MS / 1000
+    });
 
-    if (ball.z > 0 || ball.vz !== 0) {
-      ball.z += ball.vz * dt;
-      ball.vz -= GRAVITY * dt;
-      if (ball.z <= 0) {
-        ball.z = 0;
-        if (Math.abs(ball.vz) > 1.8) {
-          ball.vz = -ball.vz * 0.52; // 지면 바운드
+    player.reconnectTimer = setTimeout(() => {
+      const currentRoom = rooms.get(roomId);
+      if (!currentRoom) return;
+      const targetPlayer = currentRoom.players[slot];
+      if (targetPlayer && !targetPlayer.connected) {
+        currentRoom.players[slot] = null;
+        if (!currentRoom.players[1] && !currentRoom.players[2]) {
+          rooms.delete(roomId);
         } else {
-          ball.vz = 0;
+          io.to(roomId).emit('room_updated', serializeRoom(currentRoom));
+          io.to(roomId).emit('opponent_left', { slot });
         }
       }
-    }
+    }, RECONNECT_GRACE_MS);
+  });
+});
 
-    // 지면 구름 마찰 감속
-    const friction = ball.z > 0 ? 0.35 : 1.55;
-    const damp = Math.exp(-friction * dt);
-    ball.vx *= damp;
-    ball.vy *= damp;
-    if (Math.hypot(ball.vx, ball.vy) < 0.08) {
-      ball.vx = 0;
-      ball.vy = 0;
-    }
+// 30Hz 실시간 경기 물리 시뮬레이션 및 스냅샷 브로드캐스트 루프
+let lastSimTime = Date.now();
+setInterval(() => {
+  const now = Date.now();
+  const dt = Math.min((now - lastSimTime) / 1000, 0.05);
+  lastSimTime = now;
 
-    // 자유 공 트래핑 / 골키퍼 선방 판정
-    if ((ball.pickupCooldown || 0) <= 0 && ball.z < 1.35) {
-      let closestPlayer = null;
-      let closestDist = CONTROL_DIST;
-
-      for (let i = 0; i < match.players.length; i++) {
-        const p = match.players[i];
-        if ((p.stunTimer || 0) > 0) continue;
-        const reach = p.position === 'GK' ? 1.35 : CONTROL_DIST;
-        const d = Math.hypot(p.x - ball.x, p.y - ball.y);
-        if (d <= reach && d < closestDist) {
-          closestDist = d;
-          closestPlayer = p;
-        }
-      }
-
-      if (closestPlayer) {
-        ball.ownerId = closestPlayer.id;
-        ball.vx = 0;
-        ball.vy = 0;
-        ball.vz = 0;
-        ball.spin = 0;
-        // 공을 잡은 팀의 조작 커서를 해당 선수로 자동 전환 (GK 제외)
-        if (closestPlayer.position !== 'GK') {
-          match.controlledPlayerIds[closestPlayer.slot] = closestPlayer.id;
-        }
-      }
+  for (const [roomId, room] of rooms.entries()) {
+    if (room.status === 'STARTED' && room.match) {
+      simulation.stepMatch(room.match, room, dt);
+      io.to(roomId).emit('match_state', serializeMatchSnapshot(room));
     }
   }
+}, Math.round(1000 / TICK_RATE_HZ));
 
-  // 5. 득점 및 경기장 경계 이탈 판정
-  const goalHalfW = pitch.goalWidth * 0.5;
-  const inGoalMouth = Math.abs(ball.y) <= goalHalfW && ball.z <= 2.2;
+// 방치된 빈 방 및 만료 방 주기적 정리
+setInterval(() => {
+  const now = Date.now();
+  for (const [roomId, room] of rooms.entries()) {
+    const p1Connected = room.players[1]?.connected ?? false;
+    const p2Connected = room.players[2]?.connected ?? false;
+    const noActivePlayers = !p1Connected && !p2Connected;
 
-  if (ball.x < -halfL - BALL_RADIUS && inGoalMouth) {
-    // 왼쪽 골대 득점 -> 오른쪽 진영 팀 득점
-    const scoringSlot = match.half === 1 ? 2 : 1;
-    const concededSlot = scoringSlot === 1 ? 2 : 1;
-    match.score[scoringSlot] += 1;
-    match.bannerText = `GOAL!! ${match.teams[scoringSlot].name} 득점!`;
-    match.pauseTimer = 2.4;
-    match.pendingReset = { type: 'KICKOFF', slot: concededSlot };
-    return;
+    if (
+      (noActivePlayers && now - room.lastActivityAt > EMPTY_ROOM_TTL_MS) ||
+      now - room.createdAt > MAX_ROOM_AGE_MS
+    ) {
+      if (room.players[1]?.reconnectTimer) clearTimeout(room.players[1].reconnectTimer);
+      if (room.players[2]?.reconnectTimer) clearTimeout(room.players[2].reconnectTimer);
+      rooms.delete(roomId);
+    }
   }
+}, 60000);
 
-  if (ball.x > halfL + BALL_RADIUS && inGoalMouth) {
-    // 오른쪽 골대 득점 -> 왼쪽 진영 팀 득점
-    const scoringSlot = match.half === 1 ? 1 : 2;
-    const concededSlot = scoringSlot === 1 ? 2 : 1;
-    match.score[scoringSlot] += 1;
-    match.bannerText = `GOAL!! ${match.teams[scoringSlot].name} 득점!`;
-    match.pauseTimer = 2.4;
-    match.pendingReset = { type: 'KICKOFF', slot: concededSlot };
-    return;
-  }
-
-  // 터치라인(상하) 또는 골라인(좌우, 골대 밖) 아웃 시 인플레이 재개
-  if (Math.abs(ball.y) > halfW + 0.4 || Math.abs(ball.x) > halfL + 0.4) {
-    const safeX = clamp(ball.x, -halfL + 2.2, halfL - 2.2);
-    const safeY = clamp(ball.y, -halfW + 1.5, halfW - 1.5);
-    match.bannerText = 'OUT OF PLAY · 경기 재개';
-    match.pauseTimer = 1.0;
-    match.pendingReset = { type: 'RESTART', x: safeX, y: safeY };
-  }
-}
-
-module.exports = {
-  stepMatch,
-  handlePlayerAction,
-  resetPositionsForKickoff
-};
+server.listen(PORT, () => {
+  console.log(`ONLINE FOOTBALL 7 server running on port ${PORT}`);
+});
