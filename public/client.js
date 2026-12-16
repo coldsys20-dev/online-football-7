@@ -1,5 +1,5 @@
 (function () {
-  // 1. 플레이어 세션 고유 토큰 관리 (초대 URL과 완전히 분리, 새로고침 시 동일 슬롯 복구용)
+  // 1. 플레이어 세션 고유 토큰 관리 (초대 URL과 분리, 새로고침 시 동일 슬롯 복구용)
   function getOrCreatePlayerToken() {
     const STORAGE_KEY = 'of7_player_token';
     try {
@@ -246,7 +246,7 @@
     return `${window.location.origin}/room/${roomId}`;
   }
 
-  // 대기실 및 경기 상태 렌더링
+  // 대기실 및 경기 상태 렌더링 (room.status === 'STARTED' 기준)
   function renderRoom(room) {
     latestRoomState = room;
     currentRoomId = room.roomId;
@@ -299,13 +299,13 @@
       startHintText.textContent = "PLAYER 1과 PLAYER 2가 모두 '준비 완료'를 누르면 경기 시작 버튼이 활성화됩니다.";
     }
 
-    if (room.status === 'IN_MATCH' && room.match) {
+    if (room.status === 'STARTED' && room.match) {
+      const wasInMatch = Boolean(activeMatchState);
       activeMatchState = room.match;
       switchView('match');
       ensureGraphicsEngine(activeMatchState.pitch);
       updateMatchHud(activeMatchState);
-      // 초기 진입 시 카메라가 공과 내 선수 중심으로 부드럽게 이동하도록 시작점 설정
-      if (camera) {
+      if (!wasInMatch && camera) {
         camera.snapTo(0, 0);
       }
     } else {
