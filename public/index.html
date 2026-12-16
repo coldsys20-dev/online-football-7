@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ONLINE FOOTBALL 7 - 온라인 경기 대기실</title>
+  <title>ONLINE FOOTBALL 7</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -12,13 +12,16 @@
       <span class="brand-badge">7 vs 7</span>
       <h1>ONLINE FOOTBALL 7</h1>
     </div>
-    <div id="serverStatusBadge" class="connection-badge connecting">
-      <span class="dot"></span>
-      <span id="serverStatusText">서버 연결 중...</span>
+    <div class="header-right">
+      <span id="fpsCounter" class="fps-badge hidden">60 FPS</span>
+      <div id="serverStatusBadge" class="connection-badge connecting">
+        <span class="dot"></span>
+        <span id="serverStatusText">서버 연결 중...</span>
+      </div>
     </div>
   </header>
 
-  <main class="container">
+  <main class="container" id="mainContainer">
     <!-- 알림 메시지 배너 -->
     <div id="alertBanner" class="alert-banner hidden" role="alert"></div>
 
@@ -31,7 +34,6 @@
       </div>
 
       <div class="lobby-grid">
-        <!-- 방 만들기 패널 -->
         <div class="panel">
           <h3>새 경기방 만들기</h3>
           <p class="panel-desc">고유한 경기방 번호와 초대 링크를 발급받아 친구에게 공유합니다.</p>
@@ -40,7 +42,6 @@
           </button>
         </div>
 
-        <!-- 방 참가 패널 -->
         <div class="panel">
           <h3>초대 코드로 방 참가</h3>
           <p class="panel-desc">친구에게 받은 5자리 방 번호 또는 초대 링크 전체를 입력하세요.</p>
@@ -61,7 +62,7 @@
       </div>
 
       <div class="spec-footer">
-        <span>확정 사양 연동 대기: 7대7 실시간 대전 · FC 온라인 키보드 조작 · 국가 선택 및 포메이션 설정</span>
+        <span>7대7 실시간 온라인 축구 · 본 게임은 EA SPORTS FC ONLINE 또는 넥슨과 제휴·연관되지 않은 독립 프로젝트입니다.</span>
       </div>
     </section>
 
@@ -79,7 +80,6 @@
         <button id="leaveRoomBtn" class="btn btn-ghost">방 나가기</button>
       </div>
 
-      <!-- 초대 링크 공유 박스 -->
       <div class="invite-box">
         <label for="inviteLinkInput" class="invite-label">친구 초대 링크 (링크를 복사해 친구에게 전달하세요)</label>
         <div class="invite-row">
@@ -95,11 +95,10 @@
         </div>
       </div>
 
-      <!-- PLAYER 1 / PLAYER 2 접속 및 준비 상태 카드 -->
       <div class="players-grid">
         <div id="player1Card" class="player-card">
           <div class="player-card-header">
-            <span class="player-title">PLAYER 1</span>
+            <span class="player-title">PLAYER 1 (HOME)</span>
             <span id="p1MeTag" class="me-tag hidden">나 (ME)</span>
           </div>
           <div class="status-row">
@@ -113,7 +112,7 @@
 
         <div id="player2Card" class="player-card">
           <div class="player-card-header">
-            <span class="player-title">PLAYER 2</span>
+            <span class="player-title">PLAYER 2 (AWAY)</span>
             <span id="p2MeTag" class="me-tag hidden">나 (ME)</span>
           </div>
           <div class="status-row">
@@ -124,7 +123,6 @@
         </div>
       </div>
 
-      <!-- 하단 준비 완료 및 경기 시작 컨트롤 -->
       <div class="room-actions">
         <button id="toggleReadyBtn" class="btn btn-ready btn-large">
           준비 완료
@@ -138,45 +136,57 @@
       </p>
     </section>
 
-    <!-- 화면 3: 양쪽 동시 경기 시작 상태 확인 화면 -->
-    <section id="matchView" class="card view-section hidden">
-      <div class="match-banner">
-        <span class="step-pill success">연결 및 동기화 완료</span>
-        <h2>경기가 시작되었습니다!</h2>
-        <p class="subtitle">
-          경기방 <strong id="matchRoomId">-----</strong>의 두 플레이어가 실시간으로 동기화되었습니다.
-        </p>
-      </div>
-
-      <div class="sync-summary">
-        <div class="sync-item">
-          <span class="sync-label">PLAYER 1 상태</span>
-          <strong id="matchP1Status" class="sync-value online">연결됨 (준비 완료)</strong>
+    <!-- 화면 3: 2D Canvas 7대7 경기장 화면 -->
+    <section id="matchView" class="match-shell hidden">
+      <div class="scoreboard-bar">
+        <div class="team-box home">
+          <span class="team-kit-swatch home-swatch"></span>
+          <strong id="hudHomeName">HOME TEAM</strong>
+          <span id="hudHomeScore" class="score-num">0</span>
         </div>
-        <div class="sync-item">
-          <span class="sync-label">PLAYER 2 상태</span>
-          <strong id="matchP2Status" class="sync-value online">연결됨 (준비 완료)</strong>
+
+        <div class="clock-box">
+          <span id="hudHalfBadge" class="half-badge">전반 1H</span>
+          <strong id="hudMatchClock" class="match-clock">00:00</strong>
+          <span id="hudRoomTag" class="room-mini-tag">ROOM -----</span>
+        </div>
+
+        <div class="team-box away">
+          <span id="hudAwayScore" class="score-num">0</span>
+          <strong id="hudAwayName">AWAY TEAM</strong>
+          <span class="team-kit-swatch away-swatch"></span>
         </div>
       </div>
 
-      <div class="next-stage-box">
-        <h3>다음 통합 예정 모듈 (지시서 01 ~ 04 확정 사양)</h3>
-        <ul>
-          <li><strong>팀 구성(지시서 02):</strong> 국가대표팀 선택 및 2-3-1 / 3-2-1 / 2-2-2 포메이션 드래그 배치</li>
-          <li><strong>경기 엔진(지시서 01·03·04):</strong> FC 온라인 키보드 조작(방향키, E/C/S/D/A/W/Q/Z) 기반 7대7 실시간 경기</li>
-        </ul>
+      <div id="canvasWrapper" class="canvas-wrapper">
+        <canvas id="pitchCanvas"></canvas>
       </div>
 
-      <div class="room-actions">
-        <button id="backToLobbyBtn" class="btn btn-secondary">
-          대기실로 돌아가기 (재테스트)
-        </button>
+      <div class="match-bottom-bar">
+        <div class="controlled-info">
+          <span class="ctrl-pill">직접 조작 선수</span>
+          <strong id="hudControlledPlayer">HOME #8 (MF)</strong>
+          <span id="hudSideNote" class="side-note">PLAYER 1 · 홈팀</span>
+        </div>
+
+        <div class="stage-controls">
+          <button id="toggleCameraModeBtn" class="btn btn-small btn-secondary">
+            카메라: 중계 시점
+          </button>
+          <button id="toggleNamesBtn" class="btn btn-small btn-ghost">
+            선수 이름: ON
+          </button>
+          <button id="backToLobbyBtn" class="btn btn-small btn-ghost">
+            대기실 복귀
+          </button>
+        </div>
       </div>
     </section>
   </main>
 
   <script src="/socket.io/socket.io.js"></script>
+  <script src="/game/camera.js"></script>
+  <script src="/game/renderer.js"></script>
   <script src="/client.js"></script>
 </body>
 </html>
-
