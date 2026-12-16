@@ -1,179 +1,205 @@
-(function (global) {
-  'use strict';
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ONLINE FOOTBALL 7</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="top-bar">
+    <div class="brand">
+      <span class="brand-badge">7 vs 7</span>
+      <h1>ONLINE FOOTBALL 7</h1>
+    </div>
+    <div class="header-right">
+      <span id="fpsCounter" class="fps-badge hidden">60 FPS</span>
+      <div id="serverStatusBadge" class="connection-badge connecting">
+        <span class="dot"></span>
+        <span id="serverStatusText">서버 연결 중...</span>
+      </div>
+    </div>
+  </header>
 
-  // FC 온라인 표준 키보드 매핑 정의
-  const ACTION_KEYS = {
-    KeyS: 'PASS_SHORT',   // 공격: 짧은 패스 / 수비: 커서(선수) 변경
-    KeyA: 'PASS_LOB',     // 공격: 로빙 패스·크로스 / 수비: 슬라이딩 태클
-    KeyW: 'PASS_THROUGH', // 공격: 스루 패스 / 수비: 골키퍼 전진
-    KeyD: 'SHOOT',        // 공격: 슈팅·걷어내기 / 수비: 스탠딩 태클·압박
-    Space: 'SKILL'        // 개인기 / 특수 동작
-  };
+  <main class="container" id="mainContainer">
+    <!-- 알림 메시지 배너 -->
+    <div id="alertBanner" class="alert-banner hidden" role="alert"></div>
 
-  const PREVENT_SCROLL_CODES = new Set([
-    'ArrowUp',
-    'ArrowDown',
-    'ArrowLeft',
-    'ArrowRight',
-    'Space'
-  ]);
+    <!-- 화면 1: 메인 로비 (온라인 경기 / 방 만들기 / 방 참가) -->
+    <section id="lobbyView" class="card view-section">
+      <div class="section-header">
+        <span class="step-pill">온라인 경기</span>
+        <h2>친구와 실시간 1:1 온라인 대전</h2>
+        <p class="subtitle">별도 프로그램 설치 없이 초대 링크만으로 서로 다른 크롬북에서 바로 접속할 수 있습니다.</p>
+      </div>
 
-  class KeyboardInputController {
-    constructor() {
-      this.enabled = false;
-      this.keysDown = new Set();
+      <div class="lobby-grid">
+        <div class="panel">
+          <h3>새 경기방 만들기</h3>
+          <p class="panel-desc">고유한 경기방 번호와 초대 링크를 발급받아 친구에게 공유합니다.</p>
+          <button id="createRoomBtn" class="btn btn-primary btn-large" disabled>
+            방 만들기
+          </button>
+        </div>
 
-      // 재사용 입력 상태 버퍼 (Zero-Allocation)
-      this.state = {
-        moveX: 0,
-        moveY: 0,
-        sprint: false,   // E 키 (전력 질주)
-        qMod: false,     // Q 키 (침투 지시 / 로빙 스루 / 개인기 보조)
-        zMod: false,     // Z 키 (감아차기 / 땅볼 강패스 보조)
-        jockey: false,   // C 키 (수비 견제 / 볼 키핑)
-        chargingAction: null,
-        chargePower: 0
-      };
+        <div class="panel">
+          <h3>초대 코드로 방 참가</h3>
+          <p class="panel-desc">친구에게 받은 5자리 방 번호 또는 초대 링크 전체를 입력하세요.</p>
+          <form id="joinRoomForm" class="join-form">
+            <input
+              type="text"
+              id="roomCodeInput"
+              class="input-field"
+              placeholder="예: A82K9 또는 초대 링크 붙여넣기"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="submit" id="joinRoomBtn" class="btn btn-secondary" disabled>
+              방 참가
+            </button>
+          </form>
+        </div>
+      </div>
 
-      this._chargeStartTime = 0;
-      this._maxChargeMs = 850; // 0.85초 누르면 게이지 100%
-      this._pendingAction = null;
+      <div class="spec-footer">
+        <span>7대7 실시간 온라인 축구 · 본 게임은 EA SPORTS FC ONLINE 또는 넥슨과 제휴·연관되지 않은 독립 프로젝트입니다.</span>
+      </div>
+    </section>
 
-      this._onKeyDown = this._handleKeyDown.bind(this);
-      this._onKeyUp = this._handleKeyUp.bind(this);
-      this._onBlur = this._handleBlur.bind(this);
+    <!-- 화면 2: 온라인 대기실 -->
+    <section id="roomView" class="card view-section hidden">
+      <div class="room-top">
+        <div>
+          <span class="step-pill">온라인 대기실</span>
+          <div class="room-code-row">
+            <span class="label">경기방 번호</span>
+            <strong id="displayRoomId" class="room-code">-----</strong>
+            <span id="mySlotBadge" class="my-slot-tag">내 위치 확인 중</span>
+          </div>
+        </div>
+        <button id="leaveRoomBtn" class="btn btn-ghost">방 나가기</button>
+      </div>
 
-      window.addEventListener('keydown', this._onKeyDown, { passive: false });
-      window.addEventListener('keyup', this._onKeyUp);
-      window.addEventListener('blur', this._onBlur);
-    }
+      <div class="invite-box">
+        <label for="inviteLinkInput" class="invite-label">친구 초대 링크 (링크를 복사해 친구에게 전달하세요)</label>
+        <div class="invite-row">
+          <input
+            type="text"
+            id="inviteLinkInput"
+            class="input-field invite-input"
+            readonly
+          />
+          <button id="copyInviteBtn" class="btn btn-primary">
+            초대 링크 복사
+          </button>
+        </div>
+      </div>
 
-    setEnabled(flag) {
-      this.enabled = Boolean(flag);
-      if (!this.enabled) {
-        this._resetAll();
-      }
-    }
+      <div class="players-grid">
+        <div id="player1Card" class="player-card">
+          <div class="player-card-header">
+            <span class="player-title">PLAYER 1 (HOME)</span>
+            <span id="p1MeTag" class="me-tag hidden">나 (ME)</span>
+          </div>
+          <div class="status-row">
+            <span id="p1ConnDot" class="status-dot offline"></span>
+            <span id="p1ConnText" class="status-text">접속 대기 중</span>
+          </div>
+          <div id="p1ReadyBadge" class="ready-badge not-ready">준비 대기</div>
+        </div>
 
-    _resetAll() {
-      this.keysDown.clear();
-      this.state.moveX = 0;
-      this.state.moveY = 0;
-      this.state.sprint = false;
-      this.state.qMod = false;
-      this.state.zMod = false;
-      this.state.jockey = false;
-      this.state.chargingAction = null;
-      this.state.chargePower = 0;
-      this._chargeStartTime = 0;
-      this._pendingAction = null;
-    }
+        <div class="vs-divider">VS</div>
 
-    _isTypingTarget(target) {
-      if (!target) return false;
-      const tag = target.tagName;
-      return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable;
-    }
+        <div id="player2Card" class="player-card">
+          <div class="player-card-header">
+            <span class="player-title">PLAYER 2 (AWAY)</span>
+            <span id="p2MeTag" class="me-tag hidden">나 (ME)</span>
+          </div>
+          <div class="status-row">
+            <span id="p2ConnDot" class="status-dot offline"></span>
+            <span id="p2ConnText" class="status-text">상대방 입장 대기 중...</span>
+          </div>
+          <div id="p2ReadyBadge" class="ready-badge not-ready">준비 대기</div>
+        </div>
+      </div>
 
-    _handleKeyDown(e) {
-      if (!this.enabled || this._isTypingTarget(e.target)) return;
+      <div class="room-actions">
+        <button id="toggleReadyBtn" class="btn btn-ready btn-large">
+          준비 완료
+        </button>
+        <button id="startMatchBtn" class="btn btn-start btn-large" disabled>
+          경기 시작
+        </button>
+      </div>
+      <p id="startHintText" class="hint-text">
+        PLAYER 1과 PLAYER 2가 모두 접속하고 '준비 완료'를 누르면 경기 시작 버튼이 활성화됩니다.
+      </p>
+    </section>
 
-      if (PREVENT_SCROLL_CODES.has(e.code)) {
-        e.preventDefault();
-      }
+    <!-- 화면 3: 2D Canvas 7대7 경기장 화면 -->
+    <section id="matchView" class="match-shell hidden">
+      <div class="scoreboard-bar">
+        <div class="team-box home">
+          <span class="team-kit-swatch home-swatch"></span>
+          <strong id="hudHomeName">HOME TEAM</strong>
+          <span id="hudHomeScore" class="score-num">0</span>
+        </div>
 
-      if (e.repeat) return;
-      this.keysDown.add(e.code);
+        <div class="clock-box">
+          <span id="hudHalfBadge" class="half-badge">전반 1H</span>
+          <strong id="hudMatchClock" class="match-clock">00:00</strong>
+          <span id="hudRoomTag" class="room-mini-tag">ROOM -----</span>
+        </div>
 
-      // 패스·슈팅 등 게이지 기반 액션 키를 누르기 시작한 시점 기록
-      const actionType = ACTION_KEYS[e.code];
-      if (actionType && !this.state.chargingAction) {
-        this.state.chargingAction = actionType;
-        this._chargeStartTime = performance.now();
-        this.state.chargePower = 0.15;
-      }
-    }
+        <div class="team-box away">
+          <span id="hudAwayScore" class="score-num">0</span>
+          <strong id="hudAwayName">AWAY TEAM</strong>
+          <span class="team-kit-swatch away-swatch"></span>
+        </div>
+      </div>
 
-    _handleKeyUp(e) {
-      this.keysDown.delete(e.code);
+      <div id="canvasWrapper" class="canvas-wrapper">
+        <canvas id="pitchCanvas"></canvas>
 
-      const actionType = ACTION_KEYS[e.code];
-      if (actionType && this.state.chargingAction === actionType) {
-        const elapsed = Math.max(0, performance.now() - this._chargeStartTime);
-        const power = Math.min(1.0, Math.max(0.18, elapsed / this._maxChargeMs));
+        <!-- 골 / 후반 시작 / 경기 종료 중앙 안내 배너 -->
+        <div id="matchBannerOverlay" class="match-banner-overlay hidden">GOAL!!</div>
 
-        this._pendingAction = {
-          type: actionType,
-          power: Number(power.toFixed(2)),
-          q: this.keysDown.has('KeyQ'),
-          z: this.keysDown.has('KeyZ'),
-          e: this.keysDown.has('KeyE'),
-          c: this.keysDown.has('KeyC'),
-          dirX: this.state.moveX,
-          dirY: this.state.moveY
-        };
+        <!-- 패스·슈팅 힘 게이지 -->
+        <div id="chargeGaugeBox" class="charge-gauge-box hidden">
+          <span id="chargeLabel" class="charge-label">SHOOT</span>
+          <div class="charge-track">
+            <div id="chargeFill" class="charge-fill"></div>
+          </div>
+        </div>
+      </div>
 
-        this.state.chargingAction = null;
-        this.state.chargePower = 0;
-        this._chargeStartTime = 0;
-      }
-    }
+      <div class="match-bottom-bar">
+        <div class="controlled-info">
+          <span class="ctrl-pill">직접 조작 선수</span>
+          <strong id="hudControlledPlayer">HOME #8 (MF)</strong>
+          <span id="hudSideNote" class="side-note">PLAYER 1 · 홈팀</span>
+          <span class="key-guide">방향키: 이동 · E: 질주 · S: 패스/선수변경 · W: 스루 · A: 로빙/슬라이딩 · D: 슛/태클</span>
+        </div>
 
-    _handleBlur() {
-      this._resetAll();
-    }
+        <div class="stage-controls">
+          <button id="toggleCameraModeBtn" class="btn btn-small btn-secondary">
+            카메라: 중계 시점
+          </button>
+          <button id="toggleNamesBtn" class="btn btn-small btn-ghost">
+            선수 이름: ON
+          </button>
+          <button id="backToLobbyBtn" class="btn btn-small btn-ghost">
+            대기실 복귀
+          </button>
+        </div>
+      </div>
+    </section>
+  </main>
 
-    /**
-     * 매 프레임 호출하여 현재 이동 벡터, 보조 키, 게이지 충전량을 갱신
-     */
-    sample(flipSides) {
-      if (!this.enabled) {
-        return this.state;
-      }
-
-      let rawX = 0;
-      let rawY = 0;
-      if (this.keysDown.has('ArrowLeft')) rawX -= 1;
-      if (this.keysDown.has('ArrowRight')) rawX += 1;
-      if (this.keysDown.has('ArrowUp')) rawY -= 1;
-      if (this.keysDown.has('ArrowDown')) rawY += 1;
-
-      // 대각선 이동 시 속도가 빨라지지 않도록 단위 벡터 정규화
-      if (rawX !== 0 && rawY !== 0) {
-        const inv = 0.70710678;
-        rawX *= inv;
-        rawY *= inv;
-      }
-
-      // 후반전 진영 교대로 화면 시점이 반전된 경우 조작 방향도 화면 기준으로 맞춤
-      const sign = flipSides ? -1 : 1;
-      this.state.moveX = Number((rawX * sign).toFixed(3));
-      this.state.moveY = Number((rawY * sign).toFixed(3));
-
-      this.state.sprint = this.keysDown.has('KeyE');
-      this.state.qMod = this.keysDown.has('KeyQ');
-      this.state.zMod = this.keysDown.has('KeyZ');
-      this.state.jockey = this.keysDown.has('KeyC');
-
-      if (this.state.chargingAction) {
-        const elapsed = Math.max(0, performance.now() - this._chargeStartTime);
-        this.state.chargePower = Math.min(1.0, Math.max(0.15, elapsed / this._maxChargeMs));
-      } else {
-        this.state.chargePower = 0;
-      }
-
-      return this.state;
-    }
-
-    /**
-     * 떼는 순간 확정된 패스/슈팅 액션을 1회 꺼냄
-     */
-    consumePendingAction() {
-      const act = this._pendingAction;
-      this._pendingAction = null;
-      return act;
-    }
-  }
-
-  global.OF7Input = KeyboardInputController;
-})(window);
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="/game/camera.js"></script>
+  <script src="/game/renderer.js"></script>
+  <script src="/game/input.js"></script>
+  <script src="/client.js"></script>
+</body>
+</html>
