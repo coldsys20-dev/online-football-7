@@ -160,6 +160,17 @@
 
       <div id="canvasWrapper" class="canvas-wrapper">
         <canvas id="pitchCanvas"></canvas>
+
+        <!-- 골 / 후반 시작 / 경기 종료 중앙 안내 배너 -->
+        <div id="matchBannerOverlay" class="match-banner-overlay hidden">GOAL!!</div>
+
+        <!-- 패스·슈팅 힘 게이지 -->
+        <div id="chargeGaugeBox" class="charge-gauge-box hidden">
+          <span id="chargeLabel" class="charge-label">SHOOT</span>
+          <div class="charge-track">
+            <div id="chargeFill" class="charge-fill"></div>
+          </div>
+        </div>
       </div>
 
       <div class="match-bottom-bar">
@@ -167,6 +178,7 @@
           <span class="ctrl-pill">직접 조작 선수</span>
           <strong id="hudControlledPlayer">HOME #8 (MF)</strong>
           <span id="hudSideNote" class="side-note">PLAYER 1 · 홈팀</span>
+          <span class="key-guide">방향키: 이동 · E: 질주 · S: 패스/선수변경 · W: 스루 · A: 로빙/슬라이딩 · D: 슛/태클</span>
         </div>
 
         <div class="stage-controls">
@@ -187,6 +199,7 @@
   <script src="/socket.io/socket.io.js"></script>
   <script src="/game/camera.js"></script>
   <script src="/game/renderer.js"></script>
+  <script src="/game/input.js"></script>
   <script src="/client.js"></script>
 </body>
 </html>
