@@ -581,6 +581,62 @@ body {
   height: 100%;
 }
 
+/* 골 / 후반 시작 / 경기 종료 중앙 배너 */
+.match-banner-overlay {
+  position: absolute;
+  top: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(11, 19, 32, 0.9);
+  border: 2px solid #fde047;
+  color: #fde047;
+  font-size: 1.25rem;
+  font-weight: 900;
+  letter-spacing: 0.8px;
+  padding: 10px 26px;
+  border-radius: 999px;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+/* 패스·슈팅 힘 게이지 */
+.charge-gauge-box {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: rgba(11, 19, 32, 0.88);
+  border: 1px solid var(--border);
+  padding: 7px 14px;
+  border-radius: 10px;
+  pointer-events: none;
+}
+
+.charge-label {
+  font-family: monospace;
+  font-size: 0.82rem;
+  font-weight: 800;
+  color: #fde047;
+  min-width: 56px;
+}
+
+.charge-track {
+  width: 150px;
+  height: 10px;
+  background: #1e293b;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.charge-fill {
+  width: 0%;
+  height: 100%;
+  background: linear-gradient(90deg, #10b981 0%, #f59e0b 65%, #ef4444 100%);
+}
+
 .match-bottom-bar {
   display: flex;
   justify-content: space-between;
@@ -596,6 +652,7 @@ body {
 .controlled-info {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
 }
 
@@ -612,6 +669,15 @@ body {
 .side-note {
   font-size: 0.85rem;
   color: var(--text-muted);
+}
+
+.key-guide {
+  font-size: 0.8rem;
+  color: #cbd5e1;
+  background: var(--bg-dark);
+  border: 1px solid var(--border);
+  padding: 4px 10px;
+  border-radius: 6px;
 }
 
 .stage-controls {
