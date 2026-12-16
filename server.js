@@ -1,0 +1,451 @@
+const express = require('express');
+const http = require('http');
+const path = require('path');
+const crypto = require('crypto');
+const { Server } = require('socket.io');
+
+const app = express();
+const server = http.createServer(app);
+
+// Render 등 리버스 프록시 환경에서 HTTPS 프로토콜을 정확히 인식하도록 설정
+app.set('trust proxy', 1);
+
+const io = new Server(server, {
+  // 크롬북 학교/공용 와이파이 환경에서도 안정적으로 연결되도록 websocket + polling 모두 허용
+  transports: ['websocket', 'polling'],
+  pingInterval: 10000,
+  pingTimeout: 10000
+});
+
+const PORT = process.env.PORT || 3000;
+
+// 방 설정 상수
+const ROOM_ID_LENGTH = 5;
+const ROOM_ID_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 혼동하기 쉬운 0, O, 1, I 제외
+const RECONNECT_GRACE_MS = 30000; // 새로고침/일시적 네트워크 끊김 재접속 유예 시간 (30초)
+const EMPTY_ROOM_TTL_MS = 5 * 60 * 1000; // 전원 이탈 후 방 만료 시간 (5분)
+const MAX_ROOM_AGE_MS = 60 * 60 * 1000; // 최대 방 유지 시간 (60분)
+
+// 메모리 기반 경기방 저장소 (Map<roomId, RoomState>)
+const rooms = new Map();
+
+app.use(express.static(path.join(__dirname, 'public')));
+
+// 서버 상태 및 절전 해제 확인용 헬스 체크 엔드포인트
+app.get('/health', (req, res) => {
+  res.status(200).json({
+    status: 'ok',
+    activeRooms: rooms.size,
+    uptime: Math.floor(process.uptime())
+  });
+});
+
+// 초대 링크(/room/A82K9)로 직접 접속하거나 새로고침해도 웹 앱을 반환
+app.get('/room/:roomId', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+// 중복되지 않는 고유 방 ID 생성
+function generateUniqueRoomId() {
+  let roomId = '';
+  do {
+    let result = '';
+    const bytes = crypto.randomBytes(ROOM_ID_LENGTH);
+    for (let i = 0; i < ROOM_ID_LENGTH; i++) {
+      result += ROOM_ID_CHARS[bytes[i] % ROOM_ID_CHARS.length];
+    }
+    roomId = result;
+  } while (rooms.has(roomId));
+  return roomId;
+}
+
+// 방 ID 정규화 (전체 URL 붙여넣기 또는 소문자 입력 대응)
+function normalizeRoomId(rawInput) {
+  if (!rawInput || typeof rawInput !== 'string') return '';
+  const trimmed = rawInput.trim();
+  const match = trimmed.match(/\/room\/([A-Za-z0-9]+)/i);
+  const extracted = match ? match[1] : trimmed;
+  return extracted.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+// 클라이언트 전송용 안전 데이터 직렬화 (playerToken 등 내부 인증값은 절대 노출하지 않음)
+function serializeRoom(room) {
+  const serializePlayer = (player) => {
+    if (!player) return null;
+    return {
+      slot: player.slot,
+      connected: player.connected,
+      ready: player.ready,
+      reconnecting: !player.connected && player.disconnectedAt !== null
+    };
+  };
+
+  return {
+    roomId: room.roomId,
+    status: room.status, // 'WAITING' | 'STARTED'
+    players: {
+      1: serializePlayer(room.players[1]),
+      2: serializePlayer(room.players[2])
+    }
+  };
+}
+
+// 기존 다른 방에 참여 중이었다면 정리
+function removeSocketFromPreviousRooms(socket, currentRoomId) {
+  for (const [roomId, room] of rooms.entries()) {
+    if (roomId === currentRoomId) continue;
+    for (const slot of [1, 2]) {
+      const p = room.players[slot];
+      if (p && p.socketId === socket.id) {
+        if (p.reconnectTimer) clearTimeout(p.reconnectTimer);
+        room.players[slot] = null;
+        socket.leave(roomId);
+        const otherSlot = slot === 1 ? 2 : 1;
+        if (room.players[otherSlot]) {
+          room.players[otherSlot].ready = false;
+          room.status = 'WAITING';
+          io.to(roomId).emit('room_updated', serializeRoom(room));
+          io.to(roomId).emit('opponent_left', { slot });
+        } else {
+          rooms.delete(roomId);
+        }
+      }
+    }
+  }
+}
+
+io.on('connection', (socket) => {
+  // 1. 새로운 경기방 생성
+  socket.on('create_room', ({ playerToken }) => {
+    if (!playerToken || typeof playerToken !== 'string') {
+      socket.emit('room_error', {
+        code: 'INVALID_TOKEN',
+        message: '플레이어 식별 정보를 확인할 수 없습니다. 페이지를 새로고침해 주세요.'
+      });
+      return;
+    }
+
+    removeSocketFromPreviousRooms(socket, null);
+
+    const roomId = generateUniqueRoomId();
+    const now = Date.now();
+    const room = {
+      roomId,
+      createdAt: now,
+      lastActivityAt: now,
+      status: 'WAITING',
+      players: {
+        1: {
+          slot: 1,
+          token: playerToken,
+          socketId: socket.id,
+          connected: true,
+          ready: false,
+          disconnectedAt: null,
+          reconnectTimer: null
+        },
+        2: null
+      }
+    };
+
+    rooms.set(roomId, room);
+    socket.join(roomId);
+    socket.data.roomId = roomId;
+    socket.data.slot = 1;
+
+    socket.emit('room_joined', {
+      mySlot: 1,
+      room: serializeRoom(room)
+    });
+  });
+
+  // 2. 초대 링크 또는 방 번호로 입장 (재접속 및 중복 연결 처리 포함)
+  socket.on('join_room', ({ roomId: rawRoomId, playerToken }) => {
+    const roomId = normalizeRoomId(rawRoomId);
+
+    if (!roomId) {
+      socket.emit('room_error', {
+        code: 'INVALID_ROOM_ID',
+        message: '올바른 경기방 번호를 입력해 주세요.'
+      });
+      return;
+    }
+
+    if (!playerToken || typeof playerToken !== 'string') {
+      socket.emit('room_error', {
+        code: 'INVALID_TOKEN',
+        message: '플레이어 식별 정보를 확인할 수 없습니다. 페이지를 새로고침해 주세요.'
+      });
+      return;
+    }
+
+    const room = rooms.get(roomId);
+    if (!room) {
+      socket.emit('room_error', {
+        code: 'ROOM_NOT_FOUND',
+        message: '존재하지 않거나 만료된 경기방입니다.'
+      });
+      return;
+    }
+
+    removeSocketFromPreviousRooms(socket, roomId);
+    room.lastActivityAt = Date.now();
+
+    // Case A: 동일한 playerToken으로 새로고침/재접속 또는 중복 탭 연결한 경우
+    for (const slot of [1, 2]) {
+      const existing = room.players[slot];
+      if (existing && existing.token === playerToken) {
+        if (existing.reconnectTimer) {
+          clearTimeout(existing.reconnectTimer);
+          existing.reconnectTimer = null;
+        }
+
+        // 이전 소켓이 아직 살아있다면 중복 연결 안내 후 정리
+        if (existing.socketId && existing.socketId !== socket.id) {
+          const oldSocket = io.sockets.sockets.get(existing.socketId);
+          if (oldSocket) {
+            oldSocket.data.superseded = true;
+            oldSocket.leave(roomId);
+            oldSocket.emit('session_replaced', {
+              message: '다른 브라우저 탭에서 동일한 세션으로 접속하여 현재 탭의 연결이 종료되었습니다.'
+            });
+          }
+        }
+
+        const wasDisconnected = !existing.connected;
+        existing.socketId = socket.id;
+        existing.connected = true;
+        existing.disconnectedAt = null;
+
+        socket.join(roomId);
+        socket.data.roomId = roomId;
+        socket.data.slot = slot;
+
+        socket.emit('room_joined', {
+          mySlot: slot,
+          room: serializeRoom(room),
+          reconnected: wasDisconnected
+        });
+
+        io.to(roomId).emit('room_updated', serializeRoom(room));
+        if (wasDisconnected) {
+          socket.to(roomId).emit('opponent_reconnected', { slot });
+        }
+        return;
+      }
+    }
+
+    // Case B: 신규 플레이어 입장 (빈 슬롯 확인)
+    let assignedSlot = null;
+    if (room.players[1] === null) {
+      assignedSlot = 1;
+    } else if (room.players[2] === null) {
+      assignedSlot = 2;
+    }
+
+    if (assignedSlot === null) {
+      socket.emit('room_error', {
+        code: 'ROOM_FULL',
+        message: '이미 인원이 가득 찬 경기방입니다. (최대 2명)'
+      });
+      return;
+    }
+
+    room.players[assignedSlot] = {
+      slot: assignedSlot,
+      token: playerToken,
+      socketId: socket.id,
+      connected: true,
+      ready: false,
+      disconnectedAt: null,
+      reconnectTimer: null
+    };
+
+    socket.join(roomId);
+    socket.data.roomId = roomId;
+    socket.data.slot = assignedSlot;
+
+    socket.emit('room_joined', {
+      mySlot: assignedSlot,
+      room: serializeRoom(room),
+      reconnected: false
+    });
+
+    io.to(roomId).emit('room_updated', serializeRoom(room));
+    socket.to(roomId).emit('opponent_joined', { slot: assignedSlot });
+  });
+
+  // 3. 준비 완료 토글
+  socket.on('toggle_ready', ({ roomId: rawRoomId, playerToken }) => {
+    const roomId = normalizeRoomId(rawRoomId);
+    const room = rooms.get(roomId);
+    if (!room || room.status !== 'WAITING') return;
+
+    const slot = socket.data.slot;
+    const player = room.players[slot];
+    if (!player || player.token !== playerToken || !player.connected) return;
+
+    player.ready = !player.ready;
+    room.lastActivityAt = Date.now();
+
+    io.to(roomId).emit('room_updated', serializeRoom(room));
+  });
+
+  // 4. 양쪽 준비 완료 시 경기 시작
+  socket.on('start_match', ({ roomId: rawRoomId, playerToken }) => {
+    const roomId = normalizeRoomId(rawRoomId);
+    const room = rooms.get(roomId);
+    if (!room || room.status !== 'WAITING') return;
+
+    const slot = socket.data.slot;
+    const requester = room.players[slot];
+    if (!requester || requester.token !== playerToken) return;
+
+    const p1 = room.players[1];
+    const p2 = room.players[2];
+
+    const canStart =
+      p1 && p2 &&
+      p1.connected && p2.connected &&
+      p1.ready && p2.ready;
+
+    if (!canStart) {
+      socket.emit('room_error', {
+        code: 'NOT_READY',
+        message: '두 플레이어 모두 접속 및 준비 완료 상태여야 경기를 시작할 수 있습니다.'
+      });
+      return;
+    }
+
+    room.status = 'STARTED';
+    room.lastActivityAt = Date.now();
+
+    const serialized = serializeRoom(room);
+    io.to(roomId).emit('room_updated', serialized);
+    io.to(roomId).emit('match_started', {
+      roomId,
+      startedAt: Date.now(),
+      room: serialized
+    });
+  });
+
+  // 5. 테스트 반복을 위한 대기실 복귀
+  socket.on('return_to_lobby', ({ roomId: rawRoomId, playerToken }) => {
+    const roomId = normalizeRoomId(rawRoomId);
+    const room = rooms.get(roomId);
+    if (!room) return;
+
+    const slot = socket.data.slot;
+    const requester = room.players[slot];
+    if (!requester || requester.token !== playerToken) return;
+
+    room.status = 'WAITING';
+    if (room.players[1]) room.players[1].ready = false;
+    if (room.players[2]) room.players[2].ready = false;
+    room.lastActivityAt = Date.now();
+
+    io.to(roomId).emit('returned_to_lobby', serializeRoom(room));
+    io.to(roomId).emit('room_updated', serializeRoom(room));
+  });
+
+  // 6. 명시적 방 나가기
+  socket.on('leave_room', ({ roomId: rawRoomId, playerToken }) => {
+    const roomId = normalizeRoomId(rawRoomId);
+    const room = rooms.get(roomId);
+    if (!room) return;
+
+    const slot = socket.data.slot;
+    const player = room.players[slot];
+    if (!player || player.token !== playerToken) return;
+
+    if (player.reconnectTimer) clearTimeout(player.reconnectTimer);
+    room.players[slot] = null;
+    socket.leave(roomId);
+    socket.data.roomId = null;
+    socket.data.slot = null;
+
+    const otherSlot = slot === 1 ? 2 : 1;
+    if (room.players[otherSlot]) {
+      room.players[otherSlot].ready = false;
+      room.status = 'WAITING';
+      room.lastActivityAt = Date.now();
+      io.to(roomId).emit('room_updated', serializeRoom(room));
+      io.to(roomId).emit('opponent_left', { slot });
+    } else {
+      rooms.delete(roomId);
+    }
+  });
+
+  // 7. 브라우저 종료 / 새로고침 / 인터넷 끊김 처리
+  socket.on('disconnect', () => {
+    if (socket.data.superseded) return;
+
+    const roomId = socket.data.roomId;
+    const slot = socket.data.slot;
+    if (!roomId || !slot) return;
+
+    const room = rooms.get(roomId);
+    if (!room) return;
+
+    const player = room.players[slot];
+    // 이미 새 소켓으로 재접속이 완료된 경우 이전 disconnect 이벤트 무시
+    if (!player || player.socketId !== socket.id) return;
+
+    player.connected = false;
+    player.ready = false;
+    player.disconnectedAt = Date.now();
+    room.status = 'WAITING';
+    room.lastActivityAt = Date.now();
+
+    const otherSlot = slot === 1 ? 2 : 1;
+    if (room.players[otherSlot]) {
+      room.players[otherSlot].ready = false;
+    }
+
+    io.to(roomId).emit('room_updated', serializeRoom(room));
+    io.to(roomId).emit('opponent_disconnected', {
+      slot,
+      graceSeconds: RECONNECT_GRACE_MS / 1000
+    });
+
+    // 재접속 유예 타이머: 30초 내 복귀하지 않으면 슬롯 비우기
+    player.reconnectTimer = setTimeout(() => {
+      const currentRoom = rooms.get(roomId);
+      if (!currentRoom) return;
+      const targetPlayer = currentRoom.players[slot];
+      if (targetPlayer && !targetPlayer.connected) {
+        currentRoom.players[slot] = null;
+        if (!currentRoom.players[1] && !currentRoom.players[2]) {
+          rooms.delete(roomId);
+        } else {
+          io.to(roomId).emit('room_updated', serializeRoom(currentRoom));
+          io.to(roomId).emit('opponent_left', { slot });
+        }
+      }
+    }, RECONNECT_GRACE_MS);
+  });
+});
+
+// 방치된 빈 방 및 만료 방 주기적 정리 (메모리 누수 방지)
+setInterval(() => {
+  const now = Date.now();
+  for (const [roomId, room] of rooms.entries()) {
+    const p1Connected = room.players[1]?.connected ?? false;
+    const p2Connected = room.players[2]?.connected ?? false;
+    const noActivePlayers = !p1Connected && !p2Connected;
+
+    if (
+      (noActivePlayers && now - room.lastActivityAt > EMPTY_ROOM_TTL_MS) ||
+      now - room.createdAt > MAX_ROOM_AGE_MS
+    ) {
+      if (room.players[1]?.reconnectTimer) clearTimeout(room.players[1].reconnectTimer);
+      if (room.players[2]?.reconnectTimer) clearTimeout(room.players[2].reconnectTimer);
+      rooms.delete(roomId);
+    }
+  }
+}, 60000);
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`ONLINE FOOTBALL 7 server running on port ${PORT}`);
+});
+

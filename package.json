@@ -1,0 +1,17 @@
+{
+  "name": "online-football-7",
+  "version": "0.5.0",
+  "description": "ONLINE FOOTBALL 7 - 실시간 온라인 경기방 및 초대 링크 시스템",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
+  }
+}
+
