@@ -25,13 +25,31 @@
   let activeMatchState = null;
   let coldStartNoticeTimer = null;
 
-  // 렌더링 루프 및 카메라/렌더러 인스턴스
+  // 렌더링 루프 및 엔진 인스턴스
   let camera = null;
   let renderer = null;
+  let inputController = window.OF7Input ? new window.OF7Input() : null;
   let rafId = null;
   let lastFrameTime = 0;
   let fpsFrameCount = 0;
   let fpsLastReportTime = 0;
+
+  // 입력 전송 중복 방지 및 HUD 캐시 (불필요한 DOM 갱신 최소화)
+  let lastSentInputSig = '';
+  let lastInputEmitTime = 0;
+  let lastClockStr = '';
+  let lastBannerStr = null;
+  let lastChargeVisible = false;
+  let lastChargePercent = -1;
+  let lastControlledLabel = '';
+
+  const ACTION_LABELS = {
+    PASS_SHORT: 'PASS',
+    PASS_LOB: 'LOB / CROSS',
+    PASS_THROUGH: 'THROUGH',
+    SHOOT: 'SHOOT',
+    SKILL: 'SKILL'
+  };
 
   // DOM 요소
   const mainContainer = document.getElementById('mainContainer');
@@ -73,6 +91,11 @@
   // 경기 화면 HUD 요소
   const canvasWrapper = document.getElementById('canvasWrapper');
   const pitchCanvas = document.getElementById('pitchCanvas');
+  const matchBannerOverlay = document.getElementById('matchBannerOverlay');
+  const chargeGaugeBox = document.getElementById('chargeGaugeBox');
+  const chargeLabel = document.getElementById('chargeLabel');
+  const chargeFill = document.getElementById('chargeFill');
+
   const hudHomeName = document.getElementById('hudHomeName');
   const hudAwayName = document.getElementById('hudAwayName');
   const hudHomeScore = document.getElementById('hudHomeScore');
@@ -115,9 +138,15 @@
       mainContainer.classList.add('match-active');
       matchView.classList.remove('hidden');
       fpsCounter.classList.remove('hidden');
+      if (inputController) {
+        inputController.setEnabled(mySlot === 1 || mySlot === 2);
+      }
       startRenderLoop();
     } else {
       stopRenderLoop();
+      if (inputController) {
+        inputController.setEnabled(false);
+      }
       mainContainer.classList.remove('match-active');
       fpsCounter.classList.add('hidden');
       if (viewName === 'lobby') lobbyView.classList.remove('hidden');
@@ -157,22 +186,172 @@
 
   function updateMatchHud(match) {
     if (!match) return;
-    hudHomeName.textContent = match.teams[1].name;
-    hudAwayName.textContent = match.teams[2].name;
-    hudHomeScore.textContent = String(match.score[1]);
-    hudAwayScore.textContent = String(match.score[2]);
+
+    if (match.teams) {
+      hudHomeName.textContent = match.teams[1].name;
+      hudAwayName.textContent = match.teams[2].name;
+    }
+    if (match.score) {
+      hudHomeScore.textContent = String(match.score[1]);
+      hudAwayScore.textContent = String(match.score[2]);
+    }
+
     hudHalfBadge.textContent = match.half === 1 ? '전반 1H' : '후반 2H';
-    hudMatchClock.textContent = formatMatchTime(match.clockSeconds);
-    hudRoomTag.textContent = `ROOM ${match.roomId}`;
+
+    const clockStr = formatMatchTime(match.clockSeconds || 0);
+    if (clockStr !== lastClockStr) {
+      hudMatchClock.textContent = clockStr;
+      lastClockStr = clockStr;
+    }
+
+    if (match.roomId) {
+      hudRoomTag.textContent = `ROOM ${match.roomId}`;
+    }
 
     const myControlledId = match.controlledPlayerIds ? match.controlledPlayerIds[mySlot] : null;
-    const myPlayer = match.players.find((p) => p.id === myControlledId);
+    const myPlayer = match.players ? match.players.find((p) => p.id === myControlledId) : null;
     if (myPlayer) {
-      hudControlledPlayer.textContent = `${myPlayer.label} (${myPlayer.position})`;
+      const ctrlLabel = `${myPlayer.label} (${myPlayer.position})`;
+      if (ctrlLabel !== lastControlledLabel) {
+        hudControlledPlayer.textContent = ctrlLabel;
+        lastControlledLabel = ctrlLabel;
+      }
     }
+
+    const isLeftSide = (mySlot === 1 && match.half === 1) || (mySlot === 2 && match.half === 2);
     hudSideNote.textContent = mySlot === 1
-      ? 'PLAYER 1 · 홈팀 (왼쪽 진영)'
-      : 'PLAYER 2 · 원정팀 (오른쪽 진영)';
+      ? `PLAYER 1 · 홈팀 (${isLeftSide ? '왼쪽 진영' : '오른쪽 진영'})`
+      : `PLAYER 2 · 원정팀 (${isLeftSide ? '왼쪽 진영' : '오른쪽 진영'})`;
+
+    // 중앙 골 / 하프타임 / 종료 안내 배너 갱신
+    const banner = match.bannerText || null;
+    if (banner !== lastBannerStr) {
+      lastBannerStr = banner;
+      if (banner) {
+        matchBannerOverlay.textContent = banner;
+        matchBannerOverlay.classList.remove('hidden');
+      } else {
+        matchBannerOverlay.classList.add('hidden');
+      }
+    }
+  }
+
+  // 서버 30Hz 스냅샷을 현재 경기 상태에 병합 (보간용 목표 좌표 저장)
+  function applyMatchSnapshot(snapshot) {
+    if (!activeMatchState || !snapshot) return;
+
+    activeMatchState.half = snapshot.half;
+    activeMatchState.clockSeconds = snapshot.clockSeconds;
+    activeMatchState.score = snapshot.score;
+    activeMatchState.controlledPlayerIds = snapshot.controlledPlayerIds;
+    activeMatchState.bannerText = snapshot.bannerText;
+
+    if (snapshot.ball && activeMatchState.ball) {
+      activeMatchState.ball.serverX = snapshot.ball.x;
+      activeMatchState.ball.serverY = snapshot.ball.y;
+      activeMatchState.ball.serverZ = snapshot.ball.z;
+      activeMatchState.ball.vx = snapshot.ball.vx;
+      activeMatchState.ball.vy = snapshot.ball.vy;
+      activeMatchState.ball.ownerId = snapshot.ball.ownerId;
+    }
+
+    if (snapshot.players && activeMatchState.players) {
+      for (let i = 0; i < snapshot.players.length; i++) {
+        const sp = snapshot.players[i];
+        const localP = activeMatchState.players[i];
+        if (localP && localP.id === sp.id) {
+          localP.serverX = sp.x;
+          localP.serverY = sp.y;
+          localP.facing = sp.facing;
+          localP.stamina = sp.stamina;
+        }
+      }
+    }
+
+    updateMatchHud(activeMatchState);
+  }
+
+  // 30Hz 서버 좌표 사이를 60FPS 화면 주사율에 맞춰 부드럽게 보간
+  function interpolateEntities(dt) {
+    if (!activeMatchState) return;
+    const smooth = 1 - Math.exp(-22 * Math.min(dt, 0.05));
+
+    const ball = activeMatchState.ball;
+    if (ball && typeof ball.serverX === 'number') {
+      const dist = Math.hypot(ball.serverX - ball.x, ball.serverY - ball.y);
+      if (dist > 5.0) {
+        ball.x = ball.serverX;
+        ball.y = ball.serverY;
+        ball.z = ball.serverZ || 0;
+      } else {
+        ball.x += (ball.serverX - ball.x) * smooth;
+        ball.y += (ball.serverY - ball.y) * smooth;
+        ball.z += ((ball.serverZ || 0) - (ball.z || 0)) * smooth;
+      }
+    }
+
+    const players = activeMatchState.players;
+    if (players) {
+      for (let i = 0; i < players.length; i++) {
+        const p = players[i];
+        if (typeof p.serverX === 'number') {
+          const dist = Math.hypot(p.serverX - p.x, p.serverY - p.y);
+          if (dist > 4.5) {
+            p.x = p.serverX;
+            p.y = p.serverY;
+          } else {
+            p.x += (p.serverX - p.x) * smooth;
+            p.y += (p.serverY - p.y) * smooth;
+          }
+        }
+      }
+    }
+  }
+
+  // 키보드 입력 샘플링 및 서버 전송
+  function processAndSendInputs(now) {
+    if (!inputController || !activeMatchState || (mySlot !== 1 && mySlot !== 2)) return;
+
+    const flipSides = camera ? camera.flipSides : false;
+    const st = inputController.sample(flipSides);
+
+    // 게이지 UI 갱신
+    const showGauge = Boolean(st.chargingAction);
+    if (showGauge !== lastChargeVisible) {
+      lastChargeVisible = showGauge;
+      chargeGaugeBox.classList.toggle('hidden', !showGauge);
+    }
+    if (showGauge) {
+      const pct = Math.round(st.chargePower * 100);
+      if (pct !== lastChargePercent) {
+        lastChargePercent = pct;
+        chargeLabel.textContent = ACTION_LABELS[st.chargingAction] || 'POWER';
+        chargeFill.style.width = `${pct}%`;
+      }
+    } else {
+      lastChargePercent = -1;
+    }
+
+    // 패스/슈팅/태클 단발성 액션 즉시 전송
+    const pendingAction = inputController.consumePendingAction();
+    if (pendingAction) {
+      socket.emit('player_action', pendingAction);
+    }
+
+    // 방향키/달리기 상태 변경 시 또는 100ms 간격으로 전송
+    const sig = `${st.moveX},${st.moveY},${st.sprint ? 1 : 0},${st.qMod ? 1 : 0},${st.zMod ? 1 : 0},${st.jockey ? 1 : 0}`;
+    if (sig !== lastSentInputSig || now - lastInputEmitTime >= 100) {
+      lastSentInputSig = sig;
+      lastInputEmitTime = now;
+      socket.emit('player_input', {
+        moveX: st.moveX,
+        moveY: st.moveY,
+        sprint: st.sprint,
+        qMod: st.qMod,
+        zMod: st.zMod,
+        jockey: st.jockey
+      });
+    }
   }
 
   function startRenderLoop() {
@@ -195,6 +374,9 @@
       }
 
       if (activeMatchState && camera && renderer) {
+        processAndSendInputs(now);
+        interpolateEntities(dt);
+
         const myControlledId = activeMatchState.controlledPlayerIds
           ? activeMatchState.controlledPlayerIds[mySlot]
           : null;
@@ -310,6 +492,9 @@
       }
     } else {
       activeMatchState = null;
+      lastClockStr = '';
+      lastBannerStr = null;
+      lastControlledLabel = '';
       switchView('room');
     }
   }
@@ -402,6 +587,10 @@
     renderRoom(room);
   });
 
+  socket.on('match_state', (snapshot) => {
+    applyMatchSnapshot(snapshot);
+  });
+
   socket.on('opponent_joined', ({ slot }) => {
     showAlert(`PLAYER ${slot}님이 경기방에 입장했습니다!`, 'success', 3500);
   });
@@ -423,7 +612,7 @@
   });
 
   socket.on('match_started', ({ room }) => {
-    showAlert('경기가 시작되었습니다! 7대7 경기장이 동기화되었습니다.', 'success', 3000);
+    showAlert('경기가 시작되었습니다! 방향키와 패스·슈팅 키로 플레이하세요.', 'success', 3000);
     renderRoom(room);
   });
 
