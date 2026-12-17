@@ -1,4 +1,4 @@
-// ONLINE FOOTBALL 7 — 메인 클라이언트 컨트롤러 (5단계: 미니맵·효과음·결과창·재경기)
+// ONLINE FOOTBALL 7 — 메인 클라이언트 컨트롤러 (5단계 수정: 내장 2D 렌더러 안정화)
 (function () {
   const TOKEN_KEY = 'of7_player_token';
   const INPUT_SEND_INTERVAL_MS = 33; // 약 30Hz
@@ -110,7 +110,6 @@
     backToLobbyBtn: document.getElementById('backToLobbyBtn')
   };
 
-  // 플레이어 고유 토큰 생성/복원 (탭 단위 분리로 단독 2탭 테스트 가능)
   function getOrCreatePlayerToken() {
     try {
       let token = window.sessionStorage.getItem(TOKEN_KEY);
@@ -162,6 +161,18 @@
     return team.primaryColor || team.kitColor || team.color || team.jerseyColor || fallback;
   }
 
+  function getSafePitch(rawPitch) {
+    const rp = rawPitch || {};
+    const length = Number(rp.length);
+    const width = Number(rp.width);
+    const goalWidth = Number(rp.goalWidth);
+    return {
+      length: Number.isFinite(length) && length > 10 ? length : 68,
+      width: Number.isFinite(width) && width > 10 ? width : 44,
+      goalWidth: Number.isFinite(goalWidth) && goalWidth > 2 ? goalWidth : 9
+    };
+  }
+
   function setBarPair(v1, v2, leftEl, rightEl) {
     const total = v1 + v2;
     const p1 = total > 0 ? Math.round((v1 / total) * 100) : 50;
@@ -170,7 +181,6 @@
     if (rightEl) rightEl.style.width = `${p2}%`;
   }
 
-  // 상태 변수
   const playerToken = getOrCreatePlayerToken();
   const state = {
     connected: false,
@@ -193,46 +203,28 @@
     minimapVisible: true,
     flipSides: false,
 
+    camX: 0,
+    camY: 0,
+    camScale: 0,
+
     lastInputSentAt: 0,
     lastInputSignature: '',
     renderLoopRunning: false,
     lastFrameTime: 0,
     fpsFrames: 0,
     fpsUpdatedAt: 0,
-    alertTimer: null,
-    rendererMode: null // 'opts' | 'cam_opts' | 'match_only' | 'fallback'
+    alertTimer: null
   };
 
-  // 서브 모듈 초기화
   const input = window.OF7Input ? new window.OF7Input() : null;
   const sound = window.OF7Sound ? new window.OF7Sound() : null;
   const minimap = window.OF7Minimap && el.minimapCanvas ? new window.OF7Minimap(el.minimapCanvas) : null;
   const pitchCtx = el.pitchCanvas ? el.pitchCanvas.getContext('2d') : null;
 
-  let camera = null;
-  if (window.OF7Camera) {
-    try {
-      camera = new window.OF7Camera();
-    } catch (e) {
-      camera = null;
-    }
-  }
-
-  let renderer = null;
-  if (window.OF7Renderer && el.pitchCanvas) {
-    try {
-      renderer = new window.OF7Renderer(el.pitchCanvas, camera);
-    } catch (e) {
-      renderer = null;
-    }
-  }
-
-  // Socket.io 연결
   const socket = io({
     transports: ['websocket', 'polling']
   });
 
-  // 알림 배너
   function showAlert(message, type = 'info', durationMs = 3500) {
     if (!el.alertBanner) return;
     if (state.alertTimer) {
@@ -291,7 +283,6 @@
     }
   }
 
-  // 대기실 UI 렌더링
   function updatePlayerCard(slot, player) {
     const isP1 = slot === 1;
     const card = isP1 ? el.player1Card : el.player2Card;
@@ -490,7 +481,6 @@
       el.hudHalfBadge.textContent = '전반 1H';
     }
 
-    // 조작 선수 표시
     const mySlot = state.mySlot === 2 ? 2 : 1;
     const ctrlId = snapshot.controlledPlayerIds?.[mySlot];
     const ctrlPlayer = (snapshot.players || []).find((p) => p.id === ctrlId);
@@ -502,7 +492,6 @@
     el.hudSideNote.textContent =
       mySlot === 1 ? 'PLAYER 1 · 홈팀' : 'PLAYER 2 · 원정팀';
 
-    // 세트피스 상단 배지
     const sp = snapshot.setPiece;
     if (sp && snapshot.matchPhase !== 'FINISHED') {
       const label = SET_PIECE_LABELS[sp.type] || '세트피스';
@@ -516,7 +505,6 @@
       el.setPieceBadge.classList.add('hidden');
     }
 
-    // 중앙 배너 (결과창이 떠 있으면 숨김)
     if (snapshot.bannerText && snapshot.matchPhase !== 'FINISHED') {
       el.matchBannerOverlay.textContent = snapshot.bannerText;
       el.matchBannerOverlay.classList.remove('hidden');
@@ -552,7 +540,6 @@
     state.lastSeenEventId = maxId;
 
     if (!sound || fresh.length === 0) return;
-    // 한 틱에 밀린 이벤트가 몰려도 마지막 2개만 재생
     const toPlay = fresh.length > 2 ? fresh.slice(-2) : fresh;
     for (let i = 0; i < toPlay.length; i++) {
       sound.play(toPlay[i].type);
@@ -572,6 +559,9 @@
     state.lastSeenEventId = 0;
     state.eventInitialized = !isReconnectJoin;
     state.lastInputSignature = '';
+    state.camX = 0;
+    state.camY = 0;
+    state.camScale = 0;
 
     setActiveView('match');
     el.resultOverlay.classList.add('hidden');
@@ -606,26 +596,26 @@
     startRenderLoop();
   }
 
-  // 스냅샷 보간 (30Hz 서버 상태 -> 60 FPS 부드러운 렌더링)
   function buildInterpolatedSnapshot(now) {
     const curr = state.currSnapshot;
+    const baseMatch = state.match || {};
+    const pitch = getSafePitch(baseMatch.pitch);
+    const teams = baseMatch.teams || {};
+
     if (!curr) {
       if (!state.match) return null;
       return {
         ...state.match,
         matchPhase: state.matchPhase,
-        pitch: state.match.pitch || { length: 68, width: 44, goalWidth: 9 },
-        teams: state.match.teams || {}
+        pitch,
+        teams
       };
     }
 
     const prev = state.prevSnapshot;
     const alpha = prev ? clamp((now - state.lastSnapshotAt) / SERVER_TICK_MS, 0, 1.15) : 1;
-    const baseMatch = state.match || {};
-    const pitch = baseMatch.pitch || { length: 68, width: 44, goalWidth: 9 };
-    const teams = baseMatch.teams || {};
 
-    if (!prev || alpha >= 1) {
+    if (!prev || !prev.ball || !curr.ball || alpha >= 1) {
       return {
         ...curr,
         pitch,
@@ -633,15 +623,20 @@
       };
     }
 
-    // 공 보간 (킥오프 등 큰 점프는 즉시 스냅)
-    const bJump = Math.hypot(curr.ball.x - prev.ball.x, curr.ball.y - prev.ball.y);
+    const cx = Number(curr.ball.x) || 0;
+    const cy = Number(curr.ball.y) || 0;
+    const cz = Number(curr.ball.z) || 0;
+    const px = Number(prev.ball.x) || 0;
+    const py = Number(prev.ball.y) || 0;
+    const pz = Number(prev.ball.z) || 0;
+    const bJump = Math.hypot(cx - px, cy - py);
     const ball = bJump > 10
-      ? { ...curr.ball }
+      ? { ...curr.ball, x: cx, y: cy, z: cz }
       : {
           ...curr.ball,
-          x: prev.ball.x + (curr.ball.x - prev.ball.x) * alpha,
-          y: prev.ball.y + (curr.ball.y - prev.ball.y) * alpha,
-          z: prev.ball.z + (curr.ball.z - prev.ball.z) * alpha
+          x: px + (cx - px) * alpha,
+          y: py + (cy - py) * alpha,
+          z: pz + (cz - pz) * alpha
         };
 
     const prevMap = new Map();
@@ -654,13 +649,16 @@
     const players = (curr.players || []).map((p) => {
       const pp = prevMap.get(p.id);
       if (!pp) return p;
-      const jump = Math.hypot(p.x - pp.x, p.y - pp.y);
-      if (jump > 8) return p;
+      const curX = Number(p.x) || 0;
+      const curY = Number(p.y) || 0;
+      const prvX = Number(pp.x) || 0;
+      const prvY = Number(pp.y) || 0;
+      if (Math.hypot(curX - prvX, curY - prvY) > 8) return p;
       return {
         ...p,
-        x: pp.x + (p.x - pp.x) * alpha,
-        y: pp.y + (p.y - pp.y) * alpha,
-        facing: lerpAngle(pp.facing || 0, p.facing || 0, alpha)
+        x: prvX + (curX - prvX) * alpha,
+        y: prvY + (curY - prvY) * alpha,
+        facing: lerpAngle(Number(pp.facing) || 0, Number(p.facing) || 0, alpha)
       };
     });
 
@@ -673,632 +671,37 @@
     };
   }
 
-  // 캔버스 DPR 크기 동기화
   function ensurePitchCanvasSize() {
     if (!el.pitchCanvas) return { w: 0, h: 0, dpr: 1 };
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const rect = el.pitchCanvas.getBoundingClientRect();
-    const cssW = Math.round(rect.width) || el.canvasWrapper.clientWidth || 800;
-    const cssH = Math.round(rect.height) || el.canvasWrapper.clientHeight || 450;
+    const wrapper = el.canvasWrapper;
+    const rect = wrapper ? wrapper.getBoundingClientRect() : el.pitchCanvas.getBoundingClientRect();
+    const cssW = Math.round(rect.width) || (wrapper ? wrapper.clientWidth : 0) || 800;
+    const cssH = Math.round(rect.height) || (wrapper ? wrapper.clientHeight : 0) || 450;
     const targetW = Math.max(200, Math.round(cssW * dpr));
     const targetH = Math.max(150, Math.round(cssH * dpr));
 
     if (el.pitchCanvas.width !== targetW || el.pitchCanvas.height !== targetH) {
       el.pitchCanvas.width = targetW;
       el.pitchCanvas.height = targetH;
-      if (renderer && typeof renderer.resize === 'function') {
-        try { renderer.resize(cssW, cssH, dpr); } catch (e) { /* 무시 */ }
-      }
     }
     return { w: cssW, h: cssH, dpr };
   }
 
-  // 예비 2D 축구장 렌더러 (기존 renderer.js 시그니처 불일치 시 자동 전환)
-  function fallbackRenderPitch(ctx, w, h, dpr, snap, opts) {
+  // 검증된 내장 2D 경기장 렌더러 (크롬북 최적화)
+  function renderPitchCanvas(ctx, w, h, dpr, snap, dt) {
     if (!ctx || !snap) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const pitch = snap.pitch || { length: 68, width: 44, goalWidth: 9 };
+    const pitch = getSafePitch(snap.pitch);
     const halfL = pitch.length * 0.5;
     const halfW = pitch.width * 0.5;
-    const flip = Boolean(opts.flipSides);
+    const flip = Boolean(state.flipSides);
 
-    // 배경 외곽 트랙
-    ctx.fillStyle = '#0f3d23';
+    // 배경 외곽 (스타디움 트랙 느낌)
+    ctx.fillStyle = '#0d2b1c';
     ctx.fillRect(0, 0, w, h);
 
-    // 카메라 스케일 및 중심
-    const fitScale = Math.min((w - 56) / (pitch.length + 5), (h - 46) / (pitch.width + 4));
-    let scale = fitScale;
-    let camX = 0;
-    let camY = 0;
-
-    if (opts.cameraMode === 'broadcast') {
-      scale = fitScale * 1.24;
-      const ballX = (flip ? -1 : 1) * (snap.ball?.x || 0);
-      const ballY = (flip ? -1 : 1) * (snap.ball?.y || 0);
-      camX = clamp(ballX * 0.38, -halfL * 0.35, halfL * 0.35);
-      camY = clamp(ballY * 0.32, -halfW * 0.28, halfW * 0.28);
-    }
-
-    const toSX = (wx) => w * 0.5 + (((flip ? -wx : wx) - camX) * scale);
-    const toSY = (wy) => h * 0.5 + (((flip ? -wy : wy) - camY) * scale);
-
-    const left = toSX(-halfL);
-    const right = toSX(halfL);
-    const top = toSY(-halfW);
-    const bottom = toSY(halfW);
-    const fieldW = right - left;
-    const fieldH = bottom - top;
-
-    // 잔디 줄무늬
-    const stripes = 12;
-    const sw = fieldW / stripes;
-    for (let i = 0; i < stripes; i++) {
-      ctx.fillStyle = i % 2 === 0 ? '#1d7a3c' : '#186a34';
-      ctx.fillRect(left + i * sw, top, sw + 0.5, fieldH);
-    }
-
-    // 라인
-    ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)';
-    ctx.lineWidth = 2;
-    ctx.strokeRect(left, top, fieldW, fieldH);
-
-    // 하프라인 & 센터 서클
-    const midX = toSX(0);
-    const midY = toSY(0);
-    ctx.beginPath();
-    ctx.moveTo(midX, top);
-    ctx.lineTo(midX, bottom);
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.arc(midX, midY, 6.2 * scale, 0, Math.PI * 2);
-    ctx.stroke();
-
-    ctx.fillStyle = '#f8fafc';
-    ctx.beginPath();
-    ctx.arc(midX, midY, Math.max(2.5, 0.32 * scale), 0, Math.PI * 2);
-    ctx.fill();
-
-    // 페널티 박스
-    const penL = 10.5 * scale;
-    const penH = 21 * scale;
-    ctx.strokeRect(left, midY - penH * 0.5, penL, penH);
-    ctx.strokeRect(right - penL, midY - penH * 0.5, penL, penH);
-
-    // 골문
-    const goalHalf = pitch.goalWidth * 0.5;
-    const goalDepth = 1.9 * scale;
-    const gyTop = toSY(-goalHalf);
-    const gyH = toSY(goalHalf) - gyTop;
-    ctx.fillStyle = 'rgba(248, 250, 252, 0.16)';
-    ctx.fillRect(left - goalDepth, gyTop, goalDepth, gyH);
-    ctx.fillRect(right, gyTop, goalDepth, gyH);
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 2.2;
-    ctx.strokeRect(left - goalDepth, gyTop, goalDepth, gyH);
-    ctx.strokeRect(right, gyTop, goalDepth, gyH);
-
-    // 선수 렌더링
-    const homeColor = pickTeamColor(snap.teams?.[1], '#2563eb');
-    const awayColor = pickTeamColor(snap.teams?.[2], '#ef4444');
-    const mySlot = opts.mySlot === 2 ? 2 : 1;
-    const myCtrlId = snap.controlledPlayerIds?.[mySlot];
-    const oppCtrlId = snap.controlledPlayerIds?.[mySlot === 1 ? 2 : 1];
-
-    const players = snap.players || [];
-    for (let i = 0; i < players.length; i++) {
-      const p = players[i];
-      const sx = toSX(p.x);
-      const sy = toSY(p.y);
-      const pr = Math.max(8, 0.62 * scale);
-      const isMyCtrl = p.id === myCtrlId;
-      const isOppCtrl = p.id === oppCtrlId;
-      const isGk = String(p.position || '').toUpperCase() === 'GK';
-
-      // 바닥 그림자
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
-      ctx.beginPath();
-      ctx.ellipse(sx, sy + pr * 0.72, pr * 0.9, pr * 0.42, 0, 0, Math.PI * 2);
-      ctx.fill();
-
-      // 조작 커서 링 & 삼각형
-      if (isMyCtrl) {
-        ctx.strokeStyle = '#fde047';
-        ctx.lineWidth = 2.4;
-        ctx.beginPath();
-        ctx.arc(sx, sy, pr + 4.5, 0, Math.PI * 2);
-        ctx.stroke();
-
-        ctx.fillStyle = '#fde047';
-        ctx.beginPath();
-        ctx.moveTo(sx, sy - pr - 7);
-        ctx.lineTo(sx - 5.5, sy - pr - 15);
-        ctx.lineTo(sx + 5.5, sy - pr - 15);
-        ctx.closePath();
-        ctx.fill();
-      } else if (isOppCtrl) {
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.arc(sx, sy, pr + 3, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      // 바라보는 방향 표시
-      const ang = flip ? p.facing + Math.PI : p.facing;
-      ctx.fillStyle = 'rgba(255,255,255,0.8)';
-      ctx.beginPath();
-      ctx.arc(sx + Math.cos(ang) * (pr + 2), sy + Math.sin(ang) * (pr + 2), 2.5, 0, Math.PI * 2);
-      ctx.fill();
-
-      // 유니폼 원형
-      ctx.fillStyle = p.slot === 1 ? homeColor : awayColor;
-      ctx.beginPath();
-      ctx.arc(sx, sy, pr, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = isGk ? '#fbbf24' : '#ffffff';
-      ctx.lineWidth = isGk ? 2.4 : 1.5;
-      ctx.stroke();
-
-      // 등번호
-      ctx.fillStyle = '#ffffff';
-      ctx.font = `bold ${Math.max(9, Math.round(pr * 0.95))}px system-ui, sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(String(p.number ?? ''), sx, sy + 0.5);
-
-      // 선수 이름
-      if (opts.showNames) {
-        const text = p.label || `${p.position}`;
-        ctx.font = '600 10px system-ui, sans-serif';
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
-        const tw = ctx.measureText(text).width + 6;
-        ctx.fillRect(sx - tw * 0.5, sy + pr + 3, tw, 13);
-        ctx.fillStyle = '#f8fafc';
-        ctx.fillText(text, sx, sy + pr + 9.5);
-      }
-    }
-
-    // 공 렌더링 (높이에 따른 그림자 분리 & 확대)
-    if (snap.ball) {
-      const bz = Math.max(0, snap.ball.z || 0);
-      const bx = toSX(snap.ball.x);
-      const by = toSY(snap.ball.y);
-      const br = Math.max(4.5, 0.34 * scale) + Math.min(4.5, bz * 0.8);
-
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.34)';
-      ctx.beginPath();
-      ctx.ellipse(bx, by + 2, br * 0.85, br * 0.5, 0, 0, Math.PI * 2);
-      ctx.fill();
-
-      const liftY = by - bz * scale * 0.65;
-      ctx.fillStyle = '#ffffff';
-      ctx.beginPath();
-      ctx.arc(bx, liftY, br, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#0f172a';
-      ctx.lineWidth = 1.4;
-      ctx.stroke();
-    }
-  }
-
-  function renderPitchFrame(snap, dt, w, h, dpr) {
-    const opts = {
-      mySlot: state.mySlot || 1,
-      showNames: state.showNames,
-      cameraMode: state.cameraMode,
-      flipSides: state.flipSides,
-      camera
-    };
-
-    if (camera) {
-      try {
-        if (typeof camera.setMode === 'function') camera.setMode(state.cameraMode);
-        if (typeof camera.update === 'function') {
-          camera.update(snap.ball || { x: 0, y: 0 }, dt, w, h, snap.pitch);
-        }
-      } catch (e) {
-        // 기존 camera.js 시그니처 불일치 시 무시
-      }
-    }
-
-    if (renderer && typeof renderer.render === 'function' && state.rendererMode !== 'fallback') {
-      if (typeof renderer.setShowNames === 'function') {
-        try { renderer.setShowNames(state.showNames); } catch (e) { /* 무시 */ }
-      }
-
-      const tryCall = (mode) => {
-        if (mode === 'opts') renderer.render(snap, opts);
-        else if (mode === 'cam_opts') renderer.render(snap, camera, opts);
-        else if (mode === 'match_only') renderer.render(snap);
-      };
-
-      if (state.rendererMode) {
-        try {
-          tryCall(state.rendererMode);
-          return;
-        } catch (e) {
-          state.rendererMode = 'fallback';
-        }
-      } else {
-        const order = renderer.render.length >= 3
-          ? ['cam_opts', 'opts', 'match_only']
-          : ['opts', 'cam_opts', 'match_only'];
-        for (let i = 0; i < order.length; i++) {
-          try {
-            tryCall(order[i]);
-            state.rendererMode = order[i];
-            return;
-          } catch (e) {
-            // 다음 시그니처 시도
-          }
-        }
-        state.rendererMode = 'fallback';
-      }
-    }
-
-    fallbackRenderPitch(pitchCtx, w, h, dpr, snap, opts);
-  }
-
-  function updateChargeGauge(sampled) {
-    const canShow =
-      state.matchPhase !== 'FINISHED' &&
-      sampled &&
-      sampled.chargingAction;
-
-    if (!canShow) {
-      el.chargeGaugeBox.classList.add('hidden');
-      return;
-    }
-
-    el.chargeLabel.textContent = CHARGE_LABELS[sampled.chargingAction] || 'POWER';
-    el.chargeFill.style.width = `${Math.round(clamp(sampled.chargePower || 0, 0, 1) * 100)}%`;
-    el.chargeGaugeBox.classList.remove('hidden');
-  }
-
-  function maybeSendInput(sampled, now) {
-    if (!state.connected || !state.roomId || state.matchPhase === 'FINISHED') return;
-
-    const sig = `${sampled.moveX.toFixed(2)},${sampled.moveY.toFixed(2)},${sampled.sprint ? 1 : 0},${sampled.qMod ? 1 : 0},${sampled.zMod ? 1 : 0},${sampled.jockey ? 1 : 0}`;
-    const changed = sig !== state.lastInputSignature;
-    const due = now - state.lastInputSentAt >= INPUT_SEND_INTERVAL_MS;
-
-    if (changed || due) {
-      state.lastInputSignature = sig;
-      state.lastInputSentAt = now;
-      socket.emit('player_input', {
-        moveX: sampled.moveX,
-        moveY: sampled.moveY,
-        sprint: sampled.sprint,
-        qMod: sampled.qMod,
-        zMod: sampled.zMod,
-        jockey: sampled.jockey
-      });
-    }
-  }
-
-  function renderLoop(now) {
-    if (!state.renderLoopRunning) return;
-    requestAnimationFrame(renderLoop);
-
-    const dt = state.lastFrameTime ? Math.min((now - state.lastFrameTime) / 1000, 0.05) : 0.016;
-    state.lastFrameTime = now;
-
-    // FPS 표시 갱신
-    state.fpsFrames += 1;
-    if (!state.fpsUpdatedAt) state.fpsUpdatedAt = now;
-    if (now - state.fpsUpdatedAt >= 500) {
-      const fps = Math.round((state.fpsFrames * 1000) / (now - state.fpsUpdatedAt));
-      el.fpsCounter.textContent = `${fps} FPS`;
-      state.fpsFrames = 0;
-      state.fpsUpdatedAt = now;
-    }
-
-    if (el.matchView.classList.contains('hidden')) return;
-
-    // 입력 샘플링 & 서버 전송
-    if (input) {
-      const sampled = input.sample(state.flipSides);
-      updateChargeGauge(sampled);
-      maybeSendInput(sampled, now);
-
-      const pendingAction = input.consumePendingAction();
-      if (pendingAction && state.connected && state.matchPhase !== 'FINISHED') {
-        socket.emit('player_action', pendingAction);
-      }
-    }
-
-    // 캔버스 & 미니맵 렌더링
-    const snap = buildInterpolatedSnapshot(now);
-    if (!snap) return;
-
-    const { w, h, dpr } = ensurePitchCanvasSize();
-    if (w > 0 && h > 0) {
-      renderPitchFrame(snap, dt, w, h, dpr);
-    }
-
-    if (minimap && state.minimapVisible && state.matchPhase !== 'FINISHED') {
-      minimap.render(snap, {
-        pitch: snap.pitch,
-        teams: snap.teams,
-        mySlot: state.mySlot || 1,
-        flipSides: state.flipSides
-      });
-    }
-  }
-
-  function startRenderLoop() {
-    if (state.renderLoopRunning) return;
-    state.renderLoopRunning = true;
-    state.lastFrameTime = performance.now();
-    requestAnimationFrame(renderLoop);
-  }
-
-  // ===== UI 버튼 이벤트 =====
-  el.createRoomBtn.addEventListener('click', () => {
-    if (sound) sound.unlock();
-    hideAlert();
-    socket.emit('create_room', { playerToken });
-  });
-
-  el.joinRoomForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    if (sound) sound.unlock();
-    const raw = el.roomCodeInput.value.trim();
-    if (!raw) {
-      showAlert('방 번호 또는 초대 링크를 입력해 주세요.', 'warning');
-      return;
-    }
-    hideAlert();
-    socket.emit('join_room', { roomId: raw, playerToken });
-  });
-
-  el.copyInviteBtn.addEventListener('click', async () => {
-    const link = el.inviteLinkInput.value;
-    if (!link) return;
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(link);
-      } else {
-        el.inviteLinkInput.select();
-        document.execCommand('copy');
-      }
-      showAlert('초대 링크가 복사되었습니다! 친구에게 보내 주세요.', 'success', 2500);
-    } catch (e) {
-      el.inviteLinkInput.select();
-      showAlert('복사 버튼을 지원하지 않는 환경입니다. 링크를 직접 복사해 주세요.', 'warning');
-    }
-  });
-
-  el.toggleReadyBtn.addEventListener('click', () => {
-    if (sound) sound.unlock();
-    if (!state.roomId) return;
-    socket.emit('toggle_ready', { roomId: state.roomId, playerToken });
-  });
-
-  el.startMatchBtn.addEventListener('click', () => {
-    if (sound) sound.unlock();
-    if (!state.roomId) return;
-    socket.emit('start_match', { roomId: state.roomId, playerToken });
-  });
-
-  el.leaveRoomBtn.addEventListener('click', () => {
-    if (state.roomId) {
-      socket.emit('leave_room', { roomId: state.roomId, playerToken });
-    }
-    state.roomId = null;
-    state.mySlot = null;
-    state.room = null;
-    state.match = null;
-    if (input) input.setEnabled(false);
-    safeUpdateUrl('/');
-    setActiveView('lobby');
-  });
-
-  function requestReturnToLobby() {
-    if (sound) sound.unlock();
-    if (!state.roomId) return;
-    socket.emit('return_to_lobby', { roomId: state.roomId, playerToken });
-  }
-
-  el.backToLobbyBtn.addEventListener('click', requestReturnToLobby);
-  el.resultBackLobbyBtn.addEventListener('click', requestReturnToLobby);
-
-  el.rematchBtn.addEventListener('click', () => {
-    if (sound) sound.unlock();
-    if (!state.roomId) return;
-    socket.emit('request_rematch', { roomId: state.roomId, playerToken });
-  });
-
-  el.toggleSoundBtn.addEventListener('click', () => {
-    if (!sound) return;
-    sound.toggle();
-    syncToggleButtons();
-  });
-
-  el.toggleMinimapBtn.addEventListener('click', () => {
-    state.minimapVisible = !state.minimapVisible;
-    syncToggleButtons();
-  });
-
-  el.toggleCameraModeBtn.addEventListener('click', () => {
-    state.cameraMode = state.cameraMode === 'broadcast' ? 'full' : 'broadcast';
-    syncToggleButtons();
-  });
-
-  el.toggleNamesBtn.addEventListener('click', () => {
-    state.showNames = !state.showNames;
-    syncToggleButtons();
-  });
-
-  // 경기장 클릭 시 키보드 포커스 확보 & 사운드 잠금 해제
-  if (el.canvasWrapper) {
-    el.canvasWrapper.addEventListener('pointerdown', () => {
-      if (sound) sound.unlock();
-      if (el.pitchCanvas && typeof el.pitchCanvas.focus === 'function') {
-        el.pitchCanvas.focus({ preventScroll: true });
-      }
-    });
-  }
-
-  // 탭 전환/창 포커스 이탈 시 달리기 멈춤 전송
-  window.addEventListener('blur', () => {
-    if (state.connected && state.roomId && state.room?.status === 'STARTED') {
-      state.lastInputSignature = '';
-      socket.emit('player_input', {
-        moveX: 0, moveY: 0, sprint: false, qMod: false, zMod: false, jockey: false
-      });
-    }
-  });
-
-  // ===== Socket.io 수신 이벤트 =====
-  socket.on('connect', () => {
-    state.connected = true;
-    updateServerBadge('connected', '서버 연결됨');
-    el.createRoomBtn.disabled = false;
-    el.joinRoomBtn.disabled = false;
-
-    if (state.roomId) {
-      socket.emit('join_room', { roomId: state.roomId, playerToken });
-    } else if (state.pendingInviteRoomId) {
-      const targetId = state.pendingInviteRoomId;
-      state.pendingInviteRoomId = null;
-      socket.emit('join_room', { roomId: targetId, playerToken });
-    }
-  });
-
-  socket.on('disconnect', () => {
-    state.connected = false;
-    updateServerBadge('disconnected', '연결 끊김 · 재연결 중');
-    el.createRoomBtn.disabled = true;
-    el.joinRoomBtn.disabled = true;
-  });
-
-  socket.on('connect_error', () => {
-    updateServerBadge('disconnected', '서버 깨우는 중...');
-  });
-
-  socket.on('room_joined', ({ mySlot, room, reconnected }) => {
-    hideAlert();
-    state.mySlot = mySlot;
-    state.roomId = room.roomId;
-    state.room = room;
-    state.match = room.match || null;
-    state.matchPhase = room.matchPhase || null;
-    state.rematchVotes = room.rematchVotes || { 1: false, 2: false };
-    safeUpdateUrl(`/room/${room.roomId}`);
-
-    if (room.status === 'STARTED') {
-      enterMatchMode(room, Boolean(reconnected));
-      if (reconnected) {
-        showAlert('경기에 다시 연결되었습니다!', 'success', 2500);
-      }
-    } else {
-      if (input) input.setEnabled(false);
-      setActiveView('room');
-      renderRoomView();
-    }
-  });
-
-  socket.on('room_updated', (room) => {
-    state.room = room;
-    state.rematchVotes = room.rematchVotes || state.rematchVotes;
-    if (room.status === 'WAITING') {
-      if (!el.roomView.classList.contains('hidden')) {
-        renderRoomView();
-      }
-    } else if (state.matchPhase === 'FINISHED') {
-      updateRematchUI();
-    }
-  });
-
-  socket.on('match_started', ({ room, rematch }) => {
-    hideAlert();
-    if (rematch) {
-      showAlert('재경기가 시작되었습니다!', 'success', 2200);
-    }
-    enterMatchMode(room, false);
-  });
-
-  socket.on('match_state', (snapshot) => {
-    if (!snapshot || el.matchView.classList.contains('hidden')) return;
-
-    state.prevSnapshot = state.currSnapshot;
-    state.currSnapshot = snapshot;
-    state.lastSnapshotAt = performance.now();
-    state.matchPhase = snapshot.matchPhase;
-    if (snapshot.rematchVotes) state.rematchVotes = snapshot.rematchVotes;
-
-    if (input) {
-      input.setEnabled(snapshot.matchPhase !== 'FINISHED');
-    }
-
-    processSoundEvents(snapshot, false);
-    updateMatchHud(snapshot);
-  });
-
-  socket.on('rematch_updated', ({ rematchVotes, requestedBy }) => {
-    state.rematchVotes = rematchVotes || { 1: false, 2: false };
-    if (requestedBy && requestedBy !== state.mySlot) {
-      showAlert("상대방이 '바로 재경기'를 요청했습니다!", 'info', 3000);
-    }
-    updateRematchUI();
-  });
-
-  socket.on('returned_to_lobby', (room) => {
-    state.room = room;
-    state.match = null;
-    state.matchPhase = null;
-    state.currSnapshot = null;
-    state.prevSnapshot = null;
-    state.rematchVotes = { 1: false, 2: false };
-    if (input) {
-      input.reset();
-      input.setEnabled(false);
-    }
-    el.resultOverlay.classList.add('hidden');
-    el.chargeGaugeBox.classList.add('hidden');
-    setActiveView('room');
-    renderRoomView();
-    showAlert('대기실로 복귀했습니다.', 'info', 2500);
-  });
-
-  socket.on('opponent_joined', () => {
-    showAlert('상대방이 경기방에 입장했습니다!', 'success', 2500);
-  });
-
-  socket.on('opponent_left', () => {
-    showAlert('상대방이 방을 나갔습니다.', 'warning', 3500);
-    if (state.matchPhase === 'FINISHED') updateRematchUI();
-  });
-
-  socket.on('opponent_disconnected', ({ graceSeconds }) => {
-    showAlert(`상대방 연결이 일시적으로 끊겼습니다. (${graceSeconds}초간 재접속 대기)`, 'warning', 4500);
-    if (state.matchPhase === 'FINISHED') updateRematchUI();
-  });
-
-  socket.on('opponent_reconnected', () => {
-    showAlert('상대방이 다시 접속했습니다!', 'success', 2500);
-    if (state.matchPhase === 'FINISHED') updateRematchUI();
-  });
-
-  socket.on('session_replaced', ({ message }) => {
-    if (input) input.setEnabled(false);
-    showAlert(message || '다른 탭에서 접속해 현재 탭 연결이 종료되었습니다.', 'error', 0);
-  });
-
-  socket.on('room_error', ({ code, message }) => {
-    showAlert(message || '요청을 처리하지 못했습니다.', 'error', 4000);
-    if (code === 'ROOM_NOT_FOUND' || code === 'ROOM_FULL') {
-      state.pendingInviteRoomId = null;
-      safeUpdateUrl('/');
-      setActiveView('lobby');
-    }
-  });
-
-  // 초기 버튼 상태 반영
-  syncToggleButtons();
-  setActiveView('lobby');
-})();
+    // 부드러운 카메라 추적 (중계 시점 / 전체 보기)
+    const fitScale = Math.min((w - 58) / (pitch.length + 6), (h - 46) / (pitch.width + 5));
+    const safeFit = Number.isFinite(fit
