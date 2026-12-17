@@ -1,9 +1,16 @@
-// 서버 권위형 7대7 경기 물리 및 조작 시뮬레이션 모듈 (30Hz 틱 기준)
+// 서버 권위형 7대7 경기 물리·AI·골키퍼·세트피스 시뮬레이션 모듈 (30Hz 틱 기준)
 
-const GRAVITY = 18.0;          // 중력 가속도 (m/s^2)
+const GRAVITY = 18.0;            // 중력 가속도 (m/s^2)
 const BALL_RADIUS = 0.22;
 const PLAYER_RADIUS = 0.55;
-const CONTROL_DIST = 1.05;     // 공 소유 판정 거리 (m)
+const MIN_PLAYER_DIST = 1.12;    // 선수 간 충돌 분리 거리
+const POST_RADIUS = 0.18;        // 골대 기둥 반지름
+const GOAL_HEIGHT = 2.4;         // 골대 높이 (크로스바 기준)
+const GOAL_NET_DEPTH = 1.9;      // 골대 그물 깊이
+const CONTROL_DIST = 1.08;       // 일반 공 트래핑 거리 (m)
+const GK_REACH_NORMAL = 1.4;     // 골키퍼 기본 손 닿는 거리
+const GK_REACH_DIVE = 1.8;       // 골키퍼 다이빙 선방 거리
+const SET_PIECE_TIMEOUT = 4.2;   // 세트피스 자동 실행 대기 시간 (초)
 
 function clamp(val, min, max) {
   return val < min ? min : val > max ? max : val;
@@ -17,19 +24,89 @@ function getPlayerById(match, id) {
   return null;
 }
 
+// 공격 방향 (+1: 오른쪽 골대 공격, -1: 왼쪽 골대 공격)
+function getAttackDir(match, slot) {
+  const halfSign = match.half === 2 ? -1 : 1;
+  return (slot === 1 ? 1 : -1) * halfSign;
+}
+
+// 포지션 문자열 + 기본 위치 기반 역할 분류 (GK | DF | MF | FW)
+function getPlayerRole(p) {
+  const pos = String(p.position || '').toUpperCase();
+  if (pos === 'GK') return 'GK';
+  if (/^(DF|CB|LB|RB|WB|SW)/.test(pos)) return 'DF';
+  if (/^(FW|ST|CF|LW|RW)/.test(pos)) return 'FW';
+  const baseAttackDir = p.slot === 1 ? 1 : -1;
+  const relX = (p.anchorX || 0) * baseAttackDir;
+  if (relX < -10) return 'DF';
+  if (relX > 8) return 'FW';
+  return 'MF';
+}
+
+// 경기 통계·이벤트·세트피스 메타데이터 초기화 (5단계 미니맵/결과창/효과음 연동용)
+function ensureMatchMeta(match) {
+  if (!match.stats) {
+    match.stats = {
+      1: { shots: 0, onTarget: 0, passes: 0, tackles: 0, possessionSec: 0 },
+      2: { shots: 0, onTarget: 0, passes: 0, tackles: 0, possessionSec: 0 }
+    };
+  }
+  if (typeof match.eventSeq !== 'number') match.eventSeq = 0;
+  if (!Array.isArray(match.recentEvents)) match.recentEvents = [];
+  if (typeof match.lastTouchSlot !== 'number' && match.lastTouchSlot !== null) {
+    match.lastTouchSlot = null;
+  }
+  if (typeof match.tempBannerTimer !== 'number') match.tempBannerTimer = 0;
+  if (typeof match.goalNetActive !== 'boolean') match.goalNetActive = false;
+  if (!match.setPiece) match.setPiece = null;
+}
+
+function pushEvent(match, type, slot = null) {
+  ensureMatchMeta(match);
+  match.eventSeq += 1;
+  match.recentEvents.push({
+    id: match.eventSeq,
+    type,
+    slot,
+    clock: Number((match.clockSeconds || 0).toFixed(2))
+  });
+  if (match.recentEvents.length > 20) {
+    match.recentEvents.shift();
+  }
+}
+
+function showTempBanner(match, text, durationSec = 1.1) {
+  if (match.pauseTimer > 0) return;
+  match.bannerText = text;
+  match.tempBannerTimer = durationSec;
+}
+
+function resetPlayerTimers(p) {
+  p.vx = 0;
+  p.vy = 0;
+  p.tackleCooldown = 0;
+  p.slideTimer = 0;
+  p.stunTimer = 0;
+  p.boostTimer = 0;
+  p.skillCooldown = 0;
+  p.gkCooldown = 0;
+  p.gkHoldTimer = 0;
+}
+
 // 득점 또는 킥오프 시 14명 선수와 공을 기본 포메이션 위치로 정렬
 function resetPositionsForKickoff(match, kickoffSlot) {
+  ensureMatchMeta(match);
   const halfSign = match.half === 2 ? -1 : 1;
+
+  match.setPiece = null;
+  match.goalNetActive = false;
+  match.tempBannerTimer = 0;
 
   for (let i = 0; i < match.players.length; i++) {
     const p = match.players[i];
     p.x = p.anchorX * halfSign;
     p.y = p.anchorY * halfSign;
-    p.vx = 0;
-    p.vy = 0;
-    p.tackleCooldown = 0;
-    p.stunTimer = 0;
-    p.boostTimer = 0;
+    resetPlayerTimers(p);
     p.facing = (p.slot === 1 ? 0 : Math.PI) + (halfSign === -1 ? Math.PI : 0);
   }
 
@@ -42,19 +119,56 @@ function resetPositionsForKickoff(match, kickoffSlot) {
   match.ball.spin = 0;
   match.ball.ownerId = null;
   match.ball.pickupCooldown = 0.25;
+  match.ball.isShot = false;
+  match.ball.shotFromSlot = null;
+  match.lastTouchSlot = kickoffSlot;
 
-  // 킥오프 팀 공격수를 중앙 원 공 위치로 전진 배치
-  const strikerId = kickoffSlot === 1 ? 'H7' : 'A7';
-  const striker = getPlayerById(match, strikerId);
+  // 킥오프 팀 공격수를 중앙 원 공 위치로 배치 (H7/A7 우선, 없으면 최전방 필드 선수)
+  const preferredId = kickoffSlot === 1 ? 'H7' : 'A7';
+  let striker = getPlayerById(match, preferredId);
+  if (!striker || striker.slot !== kickoffSlot || getPlayerRole(striker) === 'GK') {
+    const attackDir = getAttackDir(match, kickoffSlot);
+    let bestProgress = -Infinity;
+    for (let i = 0; i < match.players.length; i++) {
+      const p = match.players[i];
+      if (p.slot !== kickoffSlot || getPlayerRole(p) === 'GK') continue;
+      const prog = p.x * attackDir;
+      if (prog > bestProgress) {
+        bestProgress = prog;
+        striker = p;
+      }
+    }
+  }
+
   if (striker) {
-    striker.x = kickoffSlot === 1 ? -0.8 * halfSign : 0.8 * halfSign;
+    const attackDir = getAttackDir(match, kickoffSlot);
+    striker.x = -attackDir * 0.85;
     striker.y = 0;
+    striker.facing = attackDir > 0 ? 0 : Math.PI;
     match.controlledPlayerIds[kickoffSlot] = striker.id;
   }
+
+  pushEvent(match, 'WHISTLE', kickoffSlot);
+}
+
+// 가장 가까운 필드 선수 탐색 (특정 ID 제외 가능)
+function findClosestFieldPlayer(match, slot, x, y, excludeId = null) {
+  let best = null;
+  let bestDist = Infinity;
+  for (let i = 0; i < match.players.length; i++) {
+    const p = match.players[i];
+    if (p.slot !== slot || getPlayerRole(p) === 'GK' || p.id === excludeId) continue;
+    const d = Math.hypot(p.x - x, p.y - y);
+    if (d < bestDist) {
+      bestDist = d;
+      best = p;
+    }
+  }
+  return best;
 }
 
 // 방향 벡터 기준으로 가장 적합한 패스 대상 동료 탐색
-function findBestPassTarget(match, passer, dirX, dirY, isThrough) {
+function findBestPassTarget(match, passer, dirX, dirY, isThrough, allowWideBack = false) {
   let bestTarget = null;
   let bestScore = -Infinity;
 
@@ -72,15 +186,26 @@ function findBestPassTarget(match, passer, dirX, dirY, isThrough) {
     const dx = mate.x - passer.x;
     const dy = mate.y - passer.y;
     const dist = Math.hypot(dx, dy);
-    if (dist < 2.2 || dist > 42) continue;
+    if (dist < 2.2 || dist > 46) continue;
 
     const dot = (dx / dist) * nx + (dy / dist) * ny;
-    if (dot < 0.25) continue;
+    if (!allowWideBack && dot < 0.2) continue;
 
-    const distScore = isThrough
-      ? -Math.abs(dist - 16) * 0.04
-      : -Math.abs(dist - 11) * 0.05;
-    const score = dot * 2.4 + distScore;
+    // 가까운 상대 수비가 너무 붙어 있으면 감점 (빈 동료 우선)
+    let openBonus = 0;
+    let minOppDist = Infinity;
+    for (let j = 0; j < match.players.length; j++) {
+      const opp = match.players[j];
+      if (opp.slot === passer.slot) continue;
+      const od = Math.hypot(opp.x - mate.x, opp.y - mate.y);
+      if (od < minOppDist) minOppDist = od;
+    }
+    if (minOppDist > 4.0) openBonus = 0.45;
+    else if (minOppDist < 1.8) openBonus = -0.35;
+
+    const idealDist = isThrough ? 17 : 11;
+    const distScore = -Math.abs(dist - idealDist) * 0.045;
+    const score = dot * 2.5 + distScore + openBonus;
 
     if (score > bestScore) {
       bestScore = score;
@@ -96,15 +221,15 @@ function switchControlledPlayer(match, slot) {
   const ball = match.ball;
   const currentId = match.controlledPlayerIds[slot];
   let bestId = currentId;
-  let bestDist = Infinity;
+  let bestScore = Infinity;
 
   for (let i = 0; i < match.players.length; i++) {
     const p = match.players[i];
-    if (p.slot !== slot || p.position === 'GK') continue;
+    if (p.slot !== slot || getPlayerRole(p) === 'GK') continue;
     const d = Math.hypot(p.x - ball.x, p.y - ball.y);
-    const penalty = p.id === currentId ? 2.5 : 0;
-    if (d + penalty < bestDist) {
-      bestDist = d + penalty;
+    const penalty = p.id === currentId ? 2.4 : 0;
+    if (d + penalty < bestScore) {
+      bestScore = d + penalty;
       bestId = p.id;
     }
   }
@@ -112,9 +237,284 @@ function switchControlledPlayer(match, slot) {
   match.controlledPlayerIds[slot] = bestId;
 }
 
-// 패스 / 슈팅 / 태클 / 개인기 액션 실행
+// 세트피스(스로인 / 코너킥 / 골킥) 배치 및 선수 정렬
+function setupSetPiece(match, type, awardedSlot, x, y) {
+  ensureMatchMeta(match);
+  const pitch = match.pitch;
+  const halfL = pitch.length * 0.5;
+  const halfW = pitch.width * 0.5;
+  const attackDir = getAttackDir(match, awardedSlot);
+  const otherSlot = awardedSlot === 1 ? 2 : 1;
+
+  let ballX = x;
+  let ballY = y;
+  let taker = null;
+  let takerX = x;
+  let takerY = y;
+  let banner = '';
+  let minOppDist = 5.0;
+
+  if (type === 'THROW_IN') {
+    const sideSign = y >= 0 ? 1 : -1;
+    ballX = clamp(x, -halfL + 2.0, halfL - 2.0);
+    ballY = sideSign * (halfW - 0.12);
+    taker = findClosestFieldPlayer(match, awardedSlot, ballX, ballY);
+    takerX = ballX;
+    takerY = sideSign * (halfW + 0.65);
+    banner = `스로인 · ${match.teams[awardedSlot].name}`;
+    minOppDist = 4.6;
+  } else if (type === 'CORNER') {
+    const cornerXSign = x < 0 ? -1 : 1;
+    const cornerYSign = y >= 0 ? 1 : -1;
+    ballX = cornerXSign * (halfL - 0.35);
+    ballY = cornerYSign * (halfW - 0.35);
+    taker = findClosestFieldPlayer(match, awardedSlot, ballX, ballY);
+    takerX = ballX + cornerXSign * 0.65;
+    takerY = ballY + cornerYSign * 0.65;
+    banner = `코너킥!! · ${match.teams[awardedSlot].name}`;
+    minOppDist = 6.2;
+
+    // 코너킥: 공격수·미드필더는 상대 박스 근처로, 수비팀은 골대 앞 마크
+    let attIdx = 0;
+    let defIdx = 0;
+    for (let i = 0; i < match.players.length; i++) {
+      const p = match.players[i];
+      resetPlayerTimers(p);
+      if (taker && p.id === taker.id) continue;
+      const role = getPlayerRole(p);
+      if (role === 'GK') continue;
+
+      if (p.slot === awardedSlot) {
+        if (role === 'FW' || role === 'MF') {
+          const offsets = [
+            { dx: -5.5, dy: -2.5 },
+            { dx: -6.5, dy: 2.2 },
+            { dx: -9.5, dy: 0.0 },
+            { dx: -12.0, dy: -4.0 }
+          ];
+          const off = offsets[attIdx % offsets.length];
+          p.x = clamp(cornerXSign * (halfL + off.dx), -halfL + 3, halfL - 3);
+          p.y = off.dy;
+          p.facing = cornerXSign > 0 ? 0 : Math.PI;
+          attIdx++;
+        }
+      } else {
+        if (role === 'DF' || role === 'MF') {
+          const offsets = [
+            { dx: -4.0, dy: -2.0 },
+            { dx: -4.5, dy: 2.0 },
+            { dx: -7.5, dy: -0.5 },
+            { dx: -9.5, dy: 3.5 }
+          ];
+          const off = offsets[defIdx % offsets.length];
+          p.x = clamp(cornerXSign * (halfL + off.dx), -halfL + 2.5, halfL - 2.5);
+          p.y = off.dy;
+          defIdx++;
+        }
+      }
+    }
+  } else if (type === 'GOAL_KICK') {
+    const goalXSign = x < 0 ? -1 : 1;
+    const kickYSign = y >= 0 ? 1 : -1;
+    ballX = goalXSign * (halfL - 5.2);
+    ballY = kickYSign * Math.min(3.8, pitch.goalWidth * 0.45);
+    taker = match.players.find((p) => p.slot === awardedSlot && getPlayerRole(p) === 'GK')
+      || findClosestFieldPlayer(match, awardedSlot, ballX, ballY);
+    takerX = ballX + goalXSign * 0.7;
+    takerY = ballY;
+    banner = `골킥 · ${match.teams[awardedSlot].name}`;
+    minOppDist = 11.5;
+
+    for (let i = 0; i < match.players.length; i++) {
+      const p = match.players[i];
+      resetPlayerTimers(p);
+      if (taker && p.id === taker.id) continue;
+      if (p.slot === otherSlot) {
+        const d = Math.hypot(p.x - ballX, p.y - ballY);
+        if (d < minOppDist) {
+          p.x = clamp(ballX + attackDir * minOppDist, -halfL + 6, halfL - 6);
+        }
+      }
+    }
+  }
+
+  // 스로인/공통: 상대 선수 최소 안전 거리 확보
+  if (type !== 'CORNER') {
+    for (let i = 0; i < match.players.length; i++) {
+      const p = match.players[i];
+      if (p.slot === otherSlot) {
+        const dx = p.x - ballX;
+        const dy = p.y - ballY;
+        const d = Math.hypot(dx, dy);
+        if (d < minOppDist) {
+          const nx = d > 0.05 ? dx / d : -attackDir;
+          const ny = d > 0.05 ? dy / d : 0;
+          p.x = clamp(ballX + nx * minOppDist, -halfL + 2, halfL - 2);
+          p.y = clamp(ballY + ny * minOppDist, -halfW + 1.5, halfW - 1.5);
+        }
+      }
+    }
+  }
+
+  if (taker) {
+    taker.x = takerX;
+    taker.y = takerY;
+    taker.vx = 0;
+    taker.vy = 0;
+    taker.facing = Math.atan2(ballY - takerY, ballX - takerX) || (attackDir > 0 ? 0 : Math.PI);
+    if (type !== 'GOAL_KICK') {
+      // 스로인·코너킥은 키커가 직접 방향키로 조준해 찰 수 있게 커서 배정
+      match.controlledPlayerIds[awardedSlot] = taker.id;
+    } else if (getPlayerRole(taker) === 'GK') {
+      match.controlledPlayerIds[awardedSlot] = taker.id;
+    }
+  }
+
+  const ball = match.ball;
+  ball.x = ballX;
+  ball.y = ballY;
+  ball.z = 0;
+  ball.vx = 0;
+  ball.vy = 0;
+  ball.vz = 0;
+  ball.spin = 0;
+  ball.ownerId = null;
+  ball.pickupCooldown = 0.25;
+  ball.isShot = false;
+  ball.shotFromSlot = null;
+  match.lastTouchSlot = awardedSlot;
+
+  match.setPiece = {
+    type,
+    slot: awardedSlot,
+    takerId: taker ? taker.id : null,
+    x: ballX,
+    y: ballY,
+    timer: SET_PIECE_TIMEOUT,
+    minOppDist
+  };
+
+  match.bannerText = banner;
+  match.tempBannerTimer = 2.0;
+  pushEvent(match, 'WHISTLE', awardedSlot);
+}
+
+// 세트피스 실제 킥/스로인 실행
+function executeSetPiece(match, sp, actionType, dirX, dirY, power) {
+  const taker = getPlayerById(match, sp.takerId);
+  const slot = sp.slot;
+  const ball = match.ball;
+  const pitch = match.pitch;
+  const halfL = pitch.length * 0.5;
+  const attackDir = getAttackDir(match, slot);
+  const oppGoalX = attackDir * halfL;
+
+  const pwr = clamp(power || 0.55, 0.25, 1.0);
+  let target = null;
+  let vx = 0;
+  let vy = 0;
+  let vz = 0;
+
+  if (sp.type === 'THROW_IN') {
+    const insideY = ball.y >= 0 ? -1 : 1;
+    const aimX = Math.hypot(dirX, dirY) > 0.15 ? dirX : attackDir * 0.6;
+    const aimY = Math.hypot(dirX, dirY) > 0.15 ? dirY : insideY * 0.8;
+    target = taker ? findBestPassTarget(match, taker, aimX, aimY, false, true) : null;
+
+    if (target) {
+      const dx = target.x - ball.x;
+      const dy = target.y - ball.y;
+      const d = Math.hypot(dx, dy) || 1;
+      const spd = clamp(d * 1.1 + 4, 9.5, 16.5);
+      vx = (dx / d) * spd;
+      vy = (dy / d) * spd;
+      vz = 2.2 + d * 0.08;
+    } else {
+      const len = Math.hypot(aimX, aimY) || 1;
+      vx = (aimX / len) * 12;
+      vy = (aimY / len) * 12;
+      vz = 2.6;
+    }
+    pushEvent(match, 'PASS', slot);
+  } else if (sp.type === 'CORNER') {
+    // 코너킥: 페널티 박스 중앙~먼 포스트로 크로스
+    const boxX = oppGoalX - attackDir * (6.2 + pwr * 2.5);
+    const boxY = clamp((dirY || 0) * 5.0, -5.5, 5.5);
+    const dx = boxX - ball.x;
+    const dy = boxY - ball.y;
+    const d = Math.hypot(dx, dy) || 1;
+    const spd = actionType === 'PASS_SHORT' ? 14 : clamp(d * 1.05 + 3.5, 13, 21);
+    vx = (dx / d) * spd;
+    vy = (dy / d) * spd;
+    vz = actionType === 'PASS_SHORT' ? 0.5 : 6.2 + pwr * 2.5;
+    ball.spin = ball.y >= 0 ? -3.0 : 3.0;
+    target = findClosestFieldPlayer(match, slot, boxX, boxY, sp.takerId);
+    pushEvent(match, 'KICK', slot);
+  } else if (sp.type === 'GOAL_KICK') {
+    const aimX = Math.hypot(dirX, dirY) > 0.15 ? dirX : attackDir;
+    const aimY = Math.hypot(dirX, dirY) > 0.15 ? dirY : 0;
+    const shortKick = actionType === 'PASS_SHORT';
+    if (shortKick && taker) {
+      target = findBestPassTarget(match, taker, aimX, aimY, false, true);
+    }
+    if (target) {
+      const dx = target.x - ball.x;
+      const dy = target.y - ball.y;
+      const d = Math.hypot(dx, dy) || 1;
+      const spd = clamp(d * 1.2 + 3, 12, 22);
+      vx = (dx / d) * spd;
+      vy = (dy / d) * spd;
+      vz = 1.6;
+    } else {
+      const len = Math.hypot(aimX, aimY) || 1;
+      const spd = 19 + pwr * 8;
+      vx = (aimX / len) * spd;
+      vy = (aimY / len) * spd;
+      vz = 5.5 + pwr * 2.5;
+      target = findClosestFieldPlayer(match, slot, ball.x + (aimX / len) * 20, ball.y + (aimY / len) * 20, sp.takerId);
+    }
+    pushEvent(match, 'KICK', slot);
+  }
+
+  ball.ownerId = null;
+  ball.pickupCooldown = 0.22;
+  ball.vx = vx;
+  ball.vy = vy;
+  ball.vz = vz;
+  ball.isShot = false;
+  ball.shotFromSlot = null;
+  match.lastTouchSlot = slot;
+  match.stats[slot].passes += 1;
+
+  if (taker) {
+    taker.facing = Math.atan2(vy, vx);
+    if (getPlayerRole(taker) === 'GK') {
+      taker.gkCooldown = 0.55;
+      taker.gkHoldTimer = 0;
+    }
+  }
+  if (target && getPlayerRole(target) !== 'GK') {
+    match.controlledPlayerIds[slot] = target.id;
+  }
+
+  match.setPiece = null;
+  match.bannerText = null;
+  match.tempBannerTimer = 0;
+}
+
+// 패스 / 슈팅 / 태클 / 개인기 / 세트피스 액션 실행
 function handlePlayerAction(match, slot, action) {
   if (!match || !action || match.pauseTimer > 0) return;
+  ensureMatchMeta(match);
+
+  // 세트피스 진행 중일 때 키커 팀 액션 처리
+  if (match.setPiece) {
+    const sp = match.setPiece;
+    if (slot === sp.slot && action.type !== 'SKILL') {
+      executeSetPiece(match, sp, action.type, action.dirX || 0, action.dirY || 0, action.power || 0.55);
+    }
+    return;
+  }
 
   const actor = getPlayerById(match, match.controlledPlayerIds[slot]);
   if (!actor || (actor.stunTimer || 0) > 0) return;
@@ -122,11 +522,11 @@ function handlePlayerAction(match, slot, action) {
   const ball = match.ball;
   const hasBall = ball.ownerId === actor.id;
   const halfL = match.pitch.length * 0.5;
-  const halfSign = match.half === 2 ? -1 : 1;
-  const attackDir = (slot === 1 ? 1 : -1) * halfSign;
+  const attackDir = getAttackDir(match, slot);
 
-  const aimX = Math.hypot(action.dirX, action.dirY) > 0.15 ? action.dirX : Math.cos(actor.facing);
-  const aimY = Math.hypot(action.dirX, action.dirY) > 0.15 ? action.dirY : Math.sin(actor.facing);
+  const hasDir = Math.hypot(action.dirX, action.dirY) > 0.15;
+  const aimX = hasDir ? action.dirX : Math.cos(actor.facing);
+  const aimY = hasDir ? action.dirY : Math.sin(actor.facing);
   const aimLen = Math.hypot(aimX, aimY) || 1;
   const dirX = aimX / aimLen;
   const dirY = aimY / aimLen;
@@ -134,8 +534,14 @@ function handlePlayerAction(match, slot, action) {
 
   if (hasBall) {
     if (action.type === 'SKILL') {
-      actor.boostTimer = 0.45;
+      if ((actor.skillCooldown || 0) > 0) return;
+      actor.boostTimer = 0.5;
+      actor.skillCooldown = 1.6;
       actor.facing = Math.atan2(dirY, dirX);
+      // 공을 살짝 전방으로 치고 나가는 돌파 터치 연출
+      actor.vx = dirX * 9.8;
+      actor.vy = dirY * 9.8;
+      pushEvent(match, 'KICK', slot);
       return;
     }
 
@@ -143,58 +549,123 @@ function handlePlayerAction(match, slot, action) {
     const isLob = action.type === 'PASS_LOB' || (isThrough && action.q);
 
     if (action.type === 'PASS_SHORT' || isThrough || action.type === 'PASS_LOB') {
-      const target = findBestPassTarget(match, actor, dirX, dirY, isThrough);
+      const oppGoalX = attackDir * halfL;
+      const isCrossZone = action.type === 'PASS_LOB'
+        && Math.abs(actor.x - oppGoalX) < 17
+        && Math.abs(actor.y) > 7;
+
       let kickDirX = dirX;
       let kickDirY = dirY;
-      let kickSpeed = (action.z ? 18 : 14) + power * 12;
+      let kickSpeed = (action.z ? 19 : 14.5) + power * 12;
+      let vz = isLob ? 5.2 + power * 4.0 : 0;
+      let spin = 0;
 
-      if (target) {
-        const leadDist = isThrough ? 5.5 + power * 4.0 : 1.2;
-        const tx = target.x + attackDir * leadDist;
-        const ty = target.y + (target.vy || 0) * 0.25;
-        const dx = tx - ball.x;
-        const dy = ty - ball.y;
+      if (isCrossZone) {
+        // 측면에서 A 키 크로스: 페널티 박스 중앙~먼 포스트 쇄도 지역 투입
+        const crossX = oppGoalX - attackDir * (6.2 + power * 2.5);
+        const crossY = clamp(-Math.sign(actor.y) * (1.2 + (1 - power) * 2.0), -4.5, 4.5);
+        const dx = crossX - ball.x;
+        const dy = crossY - ball.y;
         const dist = Math.hypot(dx, dy) || 1;
         kickDirX = dx / dist;
         kickDirY = dy / dist;
-        kickSpeed = clamp(dist * 1.15 + (action.z ? 5 : 2), 11, 27);
+        kickSpeed = clamp(dist * 1.15 + 3, 14, 24);
+        vz = 5.8 + power * 3.0;
+        spin = Math.sign(actor.y) * -2.6;
 
-        match.controlledPlayerIds[slot] = target.id;
+        const boxRunner = findClosestFieldPlayer(match, slot, crossX, crossY, actor.id);
+        if (boxRunner) {
+          match.controlledPlayerIds[slot] = boxRunner.id;
+        }
+      } else {
+        const isGkDist = getPlayerRole(actor) === 'GK';
+        const target = findBestPassTarget(match, actor, dirX, dirY, isThrough, isGkDist);
+        if (target) {
+          const leadDist = isThrough ? 5.8 + power * 4.2 : 1.3;
+          const tx = clamp(target.x + attackDir * leadDist, -halfL + 1.5, halfL - 1.5);
+          const ty = clamp(target.y + (target.vy || 0) * 0.25, -match.pitch.width * 0.48, match.pitch.width * 0.48);
+          const dx = tx - ball.x;
+          const dy = ty - ball.y;
+          const dist = Math.hypot(dx, dy) || 1;
+          kickDirX = dx / dist;
+          kickDirY = dy / dist;
+          kickSpeed = clamp(dist * 1.18 + (action.z ? 5.5 : 2.5), 11.5, 28);
+          match.controlledPlayerIds[slot] = target.id;
+        } else if (isGkDist) {
+          kickSpeed = 19 + power * 8;
+          vz = 4.6;
+          const nearestOutfield = findClosestFieldPlayer(match, slot, ball.x + kickDirX * 18, ball.y + kickDirY * 18, actor.id);
+          if (nearestOutfield) match.controlledPlayerIds[slot] = nearestOutfield.id;
+        }
       }
 
       if (action.type === 'PASS_SHORT' && action.q) {
-        actor.boostTimer = 1.2;
+        // Q+S (2대1 패스): 패스한 선수가 전방 빈 공간으로 강하게 침투
+        actor.boostTimer = 1.6;
+      }
+
+      if (getPlayerRole(actor) === 'GK') {
+        actor.gkCooldown = 0.55;
+        actor.gkHoldTimer = 0;
       }
 
       ball.ownerId = null;
       ball.pickupCooldown = 0.18;
       ball.vx = kickDirX * kickSpeed;
       ball.vy = kickDirY * kickSpeed;
-      ball.vz = isLob ? 5.2 + power * 4.2 : 0;
-      ball.spin = 0;
+      ball.vz = vz;
+      ball.spin = spin;
+      ball.isShot = false;
+      ball.shotFromSlot = null;
+      match.lastTouchSlot = slot;
+      match.stats[slot].passes += 1;
       actor.facing = Math.atan2(kickDirY, kickDirX);
+      pushEvent(match, 'PASS', slot);
       return;
     }
 
     if (action.type === 'SHOOT') {
       const targetGoalX = attackDir * halfL;
-      const goalHalfW = match.pitch.goalWidth * 0.44;
-      const targetGoalY = clamp(dirY * goalHalfW * 1.35, -goalHalfW, goalHalfW);
+      const goalHalfW = match.pitch.goalWidth * 0.5;
+      // 과도하게 풀게이지(>0.9)면 약간 더 넓게 퍼져 실제 손맛 구현
+      const aimSpread = power > 0.9 ? 1.15 : 0.92;
+      const targetGoalY = clamp(dirY * goalHalfW * 1.15 * aimSpread, -goalHalfW * 1.05, goalHalfW * 1.05);
 
       const dx = targetGoalX - ball.x;
       const dy = targetGoalY - ball.y;
       const dist = Math.hypot(dx, dy) || 1;
 
-      const shotSpeed = 20 + power * 15;
+      const shotSpeed = 20.5 + power * 16.5; // 20.5 ~ 37 m/s
+      if (getPlayerRole(actor) === 'GK') {
+        actor.gkCooldown = 0.55;
+        actor.gkHoldTimer = 0;
+        const fieldMate = findClosestFieldPlayer(match, slot, ball.x + attackDir * 18, ball.y, actor.id);
+        if (fieldMate) match.controlledPlayerIds[slot] = fieldMate.id;
+      }
+
       ball.ownerId = null;
       ball.pickupCooldown = 0.2;
       ball.vx = (dx / dist) * shotSpeed;
       ball.vy = (dy / dist) * shotSpeed;
-      ball.vz = power > 0.35 ? (power - 0.25) * 5.8 : 0.4;
-      ball.spin = action.z ? (targetGoalY >= 0 ? -4.5 : 4.5) : 0;
+      ball.vz = power > 0.34 ? (power - 0.24) * 5.6 : 0.35;
+      // Z+D 감아차기: 뚜렷한 커브 회전
+      ball.spin = action.z ? (targetGoalY >= 0 ? -5.8 : 5.8) : 0;
+      ball.isShot = getPlayerRole(actor) !== 'GK';
+      ball.shotFromSlot = slot;
+      match.lastTouchSlot = slot;
+
+      if (ball.isShot) {
+        match.stats[slot].shots += 1;
+        if (Math.abs(targetGoalY) <= goalHalfW * 0.98) {
+          match.stats[slot].onTarget += 1;
+        }
+      }
+
       actor.facing = Math.atan2(dy, dx);
+      pushEvent(match, 'SHOOT', slot);
     }
   } else {
+    // [수비 / 무소유 상황]
     if (action.type === 'PASS_SHORT') {
       switchControlledPlayer(match, slot);
       return;
@@ -204,158 +675,485 @@ function handlePlayerAction(match, slot, action) {
       if ((actor.tackleCooldown || 0) > 0) return;
 
       const isSlide = action.type === 'PASS_LOB';
-      const reach = isSlide ? 1.85 : 1.35;
-      const lungeSpeed = isSlide ? 11.5 : 8.5;
+      const reach = isSlide ? 1.95 : 1.4;
+      const lungeSpeed = isSlide ? 12.2 : 9.0;
 
-      actor.tackleCooldown = isSlide ? 1.1 : 0.65;
+      actor.tackleCooldown = isSlide ? 1.15 : 0.65;
+      actor.slideTimer = isSlide ? 0.38 : 0.16;
       actor.vx = dirX * lungeSpeed;
       actor.vy = dirY * lungeSpeed;
       actor.facing = Math.atan2(dirY, dirX);
+      pushEvent(match, 'TACKLE', slot);
 
       const distToBall = Math.hypot(ball.x - actor.x, ball.y - actor.y);
-      if (distToBall <= reach && ball.z < 1.2) {
+      if (distToBall <= reach && ball.z < 1.25) {
         const prevOwner = getPlayerById(match, ball.ownerId);
         if (prevOwner && prevOwner.slot !== slot) {
-          prevOwner.stunTimer = isSlide ? 0.65 : 0.4;
+          prevOwner.stunTimer = isSlide ? 0.72 : 0.42;
+          match.stats[slot].tackles += 1;
         }
         ball.ownerId = actor.id;
         ball.vx = 0;
         ball.vy = 0;
         ball.vz = 0;
         ball.spin = 0;
+        ball.isShot = false;
+        ball.shotFromSlot = null;
+        match.lastTouchSlot = slot;
+        match.controlledPlayerIds[slot] = actor.id;
       }
     }
   }
 }
 
-// 매 틱(dt초) 전체 선수 및 공 물리 업데이트
+// 선수 간 겹침 방지 충돌 분리 (몸싸움 효과)
+function resolvePlayerCollisions(match) {
+  const players = match.players;
+  const ownerId = match.ball.ownerId;
+  const spTakerId = match.setPiece ? match.setPiece.takerId : null;
+
+  for (let i = 0; i < players.length; i++) {
+    const a = players[i];
+    for (let j = i + 1; j < players.length; j++) {
+      const b = players[j];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const d = Math.hypot(dx, dy);
+      if (d >= MIN_PLAYER_DIST) continue;
+
+      const nx = d > 0.001 ? dx / d : (i % 2 === 0 ? 1 : -1);
+      const ny = d > 0.001 ? dy / d : 0;
+      const overlap = MIN_PLAYER_DIST - d;
+
+      // 세트피스 키커는 고정, 공 소유자는 몸싸움 저항력 소폭 우위
+      let wa = 0.5;
+      let wb = 0.5;
+      if (a.id === spTakerId) { wa = 0; wb = 1; }
+      else if (b.id === spTakerId) { wa = 1; wb = 0; }
+      else if (a.id === ownerId) { wa = 0.35; wb = 0.65; }
+      else if (b.id === ownerId) { wa = 0.65; wb = 0.35; }
+
+      a.x -= nx * overlap * wa;
+      a.y -= ny * overlap * wa;
+      b.x += nx * overlap * wb;
+      b.y += ny * overlap * wb;
+    }
+  }
+}
+
+// 골대 기둥 및 크로스바 충돌 물리
+function resolveGoalpostCollisions(match) {
+  const ball = match.ball;
+  const pitch = match.pitch;
+  const halfL = pitch.length * 0.5;
+  const goalHalfW = pitch.goalWidth * 0.5;
+
+  // 4개의 골대 기둥 좌표
+  const posts = [
+    { x: -halfL, y: -goalHalfW },
+    { x: -halfL, y: goalHalfW },
+    { x: halfL, y: -goalHalfW },
+    { x: halfL, y: goalHalfW }
+  ];
+
+  const minPostDist = BALL_RADIUS + POST_RADIUS;
+  for (let i = 0; i < posts.length; i++) {
+    const post = posts[i];
+    if (ball.z > GOAL_HEIGHT + 0.15) continue;
+    const dx = ball.x - post.x;
+    const dy = ball.y - post.y;
+    const d = Math.hypot(dx, dy);
+    if (d < minPostDist) {
+      const nx = d > 0.001 ? dx / d : Math.sign(post.x) * -1;
+      const ny = d > 0.001 ? dy / d : 0;
+      ball.x = post.x + nx * (minPostDist + 0.02);
+      ball.y = post.y + ny * (minPostDist + 0.02);
+
+      const dot = ball.vx * nx + ball.vy * ny;
+      if (dot < 0) {
+        ball.vx -= 1.68 * dot * nx;
+        ball.vy -= 1.68 * dot * ny;
+        ball.vx *= 0.78;
+        ball.vy *= 0.78;
+        ball.spin *= 0.4;
+        ball.isShot = false;
+        showTempBanner(match, '골대 강타!!', 1.0);
+        pushEvent(match, 'POST', match.lastTouchSlot);
+      }
+    }
+  }
+
+  // 크로스바 충돌 판정
+  if (Math.abs(ball.y) <= goalHalfW && Math.abs(ball.z - GOAL_HEIGHT) < BALL_RADIUS + 0.12) {
+    if (Math.abs(Math.abs(ball.x) - halfL) < BALL_RADIUS + 0.15) {
+      ball.vx = -ball.vx * 0.65;
+      ball.vz = Math.abs(ball.vz) * 0.4 + 1.2;
+      ball.x = Math.sign(ball.x) * (halfL - BALL_RADIUS - 0.18);
+      ball.isShot = false;
+      showTempBanner(match, '크로스바 강타!!', 1.0);
+      pushEvent(match, 'POST', match.lastTouchSlot);
+    }
+  }
+}
+
+// 지능형 골키퍼 이동 & 슛 궤적 예측
+function computeGoalkeeperTarget(match, p, attackDir, ball) {
+  const halfL = match.pitch.length * 0.5;
+  const goalHalfW = match.pitch.goalWidth * 0.5;
+  const ownGoalX = -attackDir * halfL;
+  const standX = ownGoalX + attackDir * 2.1;
+
+  // 빠른 슛이 우리 골대로 날아오는 중이면 골라인 교차 Y 좌표 예측 후 다이빙
+  const ballHeadingToGoal = ball.ownerId === null && (ball.vx * attackDir < -12.0);
+  if (ballHeadingToGoal) {
+    const distX = ownGoalX - ball.x;
+    const tHit = distX / ball.vx;
+    if (tHit > 0 && tHit < 1.15) {
+      const predY = ball.y + ball.vy * tHit;
+      if (Math.abs(predY) <= goalHalfW + 1.8) {
+        return {
+          tx: standX - attackDir * 0.5,
+          ty: clamp(predY, -goalHalfW * 0.92, goalHalfW * 0.92),
+          speed: 8.6 // 다이빙 반응 가속
+        };
+      }
+    }
+  }
+
+  // 기본 상태: 골대 중앙과 공 사이 각도를 좁히는 포지셔닝
+  const ballDist = Math.hypot(ball.x - ownGoalX, ball.y);
+  const advance = clamp((28 - ballDist) * 0.14, 0, 3.2);
+  const targetX = ownGoalX + attackDir * (1.8 + advance);
+  const targetY = clamp(ball.y * 0.5, -goalHalfW * 0.58, goalHalfW * 0.58);
+
+  return {
+    tx: targetX,
+    ty: targetY,
+    speed: 6.2
+  };
+}
+
+// 지능형 필드 AI 선수(비조작) 이동 목표 계산
+function computeFieldAiTarget(match, p, role, attackDir, owner, closestLooseId) {
+  const pitch = match.pitch;
+  const halfL = pitch.length * 0.5;
+  const halfW = pitch.width * 0.5;
+  const halfSign = match.half === 2 ? -1 : 1;
+  const ball = match.ball;
+
+  const baseTargetX = p.anchorX * halfSign;
+  const baseTargetY = p.anchorY * halfSign;
+  const myTeamHasBall = owner && owner.slot === p.slot;
+  const oppTeamHasBall = owner && owner.slot !== p.slot;
+  const sp = match.setPiece;
+
+  // 세트피스 대기 중에는 지정 위치 근처 유지
+  if (sp) {
+    if (sp.slot !== p.slot) {
+      // 수비 팀: 공에서 최소 안전 거리 유지
+      const dx = p.x - sp.x;
+      const dy = p.y - sp.y;
+      const d = Math.hypot(dx, dy);
+      if (d < sp.minOppDist + 0.5) {
+        const nx = d > 0.05 ? dx / d : -attackDir;
+        const ny = d > 0.05 ? dy / d : 0;
+        return {
+          tx: clamp(sp.x + nx * (sp.minOppDist + 0.8), -halfL + 2.5, halfL - 2.5),
+          ty: clamp(sp.y + ny * (sp.minOppDist + 0.8), -halfW + 2.0, halfW - 2.0),
+          speed: 5.8
+        };
+      }
+    }
+    return { tx: p.x, ty: p.y, speed: 0 };
+  }
+
+  // 자유 공 상태: 가장 가까운 비조작 선수가 공 예상 위치로 적극 쇄도
+  if (!owner && p.id === closestLooseId) {
+    const predX = clamp(ball.x + ball.vx * 0.22, -halfL + 1.5, halfL - 1.5);
+    const predY = clamp(ball.y + ball.vy * 0.22, -halfW + 1.5, halfW - 1.5);
+    return { tx: predX, ty: predY, speed: 6.4 };
+  }
+
+  // Q+S(2대1 패스) 등 침투 부스트 중
+  if ((p.boostTimer || 0) > 0) {
+    const runX = clamp(Math.max((p.x + attackDir * 10) * attackDir, (ball.x + attackDir * 12) * attackDir) * attackDir, -halfL + 3.5, halfL - 3.5);
+    return {
+      tx: runX,
+      ty: clamp(baseTargetY * 0.7 + ball.y * 0.2, -halfW + 2.8, halfW - 2.8),
+      speed: 7.9
+    };
+  }
+
+  // [공격 상황: 우리 팀 볼 소유]
+  if (myTeamHasBall) {
+    const ballXShift = clamp(ball.x * 0.45, -13, 14);
+    const ballInFinalThird = ball.x * attackDir > halfL * 0.35;
+
+    let tx = baseTargetX + ballXShift * 0.7 + attackDir * (role === 'FW' ? 9.5 : role === 'MF' ? 5.5 : 2.5);
+    let ty = baseTargetY + ball.y * 0.22;
+
+    if (role === 'FW') {
+      // 공이 측면에 있으면 골문 앞/먼 포스트로 쇄도해 크로스 대기
+      if (ballInFinalThird && Math.abs(ball.y) > 7.5) {
+        tx = attackDir * (halfL - 7.5);
+        ty = (p.y >= 0 ? 1 : -1) * 3.0;
+      } else {
+        // 패스 길 확보를 위해 공 소유자에서 적당히 벌리기
+        const dyBall = p.y - ball.y;
+        if (Math.abs(dyBall) < 4.0) {
+          ty += (p.anchorY >= 0 ? 5.5 : -5.5);
+        }
+      }
+    } else if (role === 'MF') {
+      // 미드필더는 볼 소유자 전방/측면 삼각 지원
+      tx = clamp(ball.x + attackDir * (p.anchorX * attackDir > 0 ? 7.5 : -3.5), -halfL + 6, halfL - 6);
+      ty = baseTargetY * 0.65 + ball.y * 0.25;
+    }
+
+    return {
+      tx: clamp(tx, -halfL + 3.5, halfL - 3.5),
+      ty: clamp(ty, -halfW + 2.5, halfW - 2.5),
+      speed: role === 'FW' ? 6.2 : 5.6
+    };
+  }
+
+  // [수비 상황: 상대 팀 볼 소유]
+  if (oppTeamHasBall) {
+    const ownGoalX = -attackDir * halfL;
+    const goalSideShift = clamp(ball.x * 0.42, -13, 13);
+    let tx = baseTargetX + goalSideShift - attackDir * (role === 'DF' ? 2.5 : 1.5);
+    let ty = baseTargetY * 0.6 + ball.y * 0.42;
+
+    // 수비 라인 붕괴 방지: 공 소유자가 자기 진영 깊숙이 들어오면 가장 가까운 수비수가 견제
+    const distToBall = Math.hypot(p.x - ball.x, p.y - ball.y);
+    if (role === 'DF' && distToBall < 8.5 && ball.x * attackDir < 4) {
+      // 골대와 공 사이 1.6m 앞에서 길목 차단
+      const gx = ownGoalX - ball.x;
+      const gy = -ball.y;
+      const gl = Math.hypot(gx, gy) || 1;
+      tx = ball.x + (gx / gl) * 1.6;
+      ty = ball.y + (gy / gl) * 1.6;
+      return {
+        tx: clamp(tx, -halfL + 2.5, halfL - 2.5),
+        ty: clamp(ty, -halfW + 2.0, halfW - 2.0),
+        speed: 5.9
+      };
+    }
+
+    return {
+      tx: clamp(tx, -halfL + 3.0, halfL - 3.0),
+      ty: clamp(ty, -halfW + 2.5, halfW - 2.5),
+      speed: 5.6
+    };
+  }
+
+  // 기본 균형 위치
+  return {
+    tx: clamp(baseTargetX + clamp(ball.x * 0.35, -11, 11), -halfL + 3.0, halfL - 3.0),
+    ty: clamp(baseTargetY + clamp(ball.y * 0.25, -6, 6), -halfW + 2.5, halfW - 2.5),
+    speed: 5.3
+  };
+}
+
+// 매 틱(dt초) 전체 선수·공 물리·AI·세트피스 업데이트
 function stepMatch(match, room, dt) {
   if (!match || !room || room.status !== 'STARTED') return;
+  ensureMatchMeta(match);
 
   const pitch = match.pitch;
   const halfL = pitch.length * 0.5;
   const halfW = pitch.width * 0.5;
+  const goalHalfW = pitch.goalWidth * 0.5;
+  const ball = match.ball;
 
+  // 임시 배너(선방 / 골대 강타 / 세트피스 안내) 자동 종료
+  if (match.pauseTimer <= 0 && match.tempBannerTimer > 0) {
+    match.tempBannerTimer -= dt;
+    if (match.tempBannerTimer <= 0) {
+      match.tempBannerTimer = 0;
+      match.bannerText = null;
+    }
+  }
+
+  // 1. 득점 / 하프타임 / 종료 정지 타이머 처리
   if (match.pauseTimer > 0) {
     match.pauseTimer -= dt;
+
+    // 득점 직후 공이 그물 안으로 자연스럽게 감속하며 굴러가도록 연출
+    if (match.goalNetActive) {
+      ball.x += ball.vx * dt;
+      ball.y += ball.vy * dt;
+      ball.vx *= Math.exp(-3.8 * dt);
+      ball.vy *= Math.exp(-3.8 * dt);
+      ball.x = clamp(ball.x, -halfL - GOAL_NET_DEPTH, halfL + GOAL_NET_DEPTH);
+      ball.y = clamp(ball.y, -goalHalfW + 0.18, goalHalfW - 0.18);
+      if (ball.z > 0 || ball.vz !== 0) {
+        ball.z += ball.vz * dt;
+        ball.vz -= GRAVITY * dt;
+        if (ball.z <= 0) { ball.z = 0; ball.vz = 0; }
+      }
+      // 선수들도 부드럽게 멈춤
+      for (let i = 0; i < match.players.length; i++) {
+        match.players[i].vx *= Math.exp(-5.0 * dt);
+        match.players[i].vy *= Math.exp(-5.0 * dt);
+      }
+    }
+
     if (match.pauseTimer <= 0) {
       match.pauseTimer = 0;
       match.bannerText = null;
+      match.goalNetActive = false;
       if (match.pendingReset) {
         const resetInfo = match.pendingReset;
         match.pendingReset = null;
         if (resetInfo.type === 'KICKOFF') {
           resetPositionsForKickoff(match, resetInfo.slot);
-        } else if (resetInfo.type === 'RESTART') {
-          match.ball.x = resetInfo.x;
-          match.ball.y = resetInfo.y;
-          match.ball.z = 0;
-          match.ball.vx = 0;
-          match.ball.vy = 0;
-          match.ball.vz = 0;
-          match.ball.spin = 0;
-          match.ball.ownerId = null;
-          match.ball.pickupCooldown = 0.1;
         }
       }
     }
     return;
   }
 
+  // 2. 경기 시간 및 전·후반 진행
   match.clockSeconds += dt;
   if (match.half === 1 && match.clockSeconds >= match.halfDurationSeconds) {
     match.half = 2;
     room.matchPhase = 'SECOND_HALF';
+    match.setPiece = null;
     match.bannerText = '후반전 시작! 진영이 교대됩니다.';
-    match.pauseTimer = 2.0;
+    match.pauseTimer = 2.2;
     match.pendingReset = { type: 'KICKOFF', slot: 2 };
+    pushEvent(match, 'HALFTIME', null);
     return;
   } else if (match.half === 2 && match.clockSeconds >= match.halfDurationSeconds * 2) {
     match.clockSeconds = match.halfDurationSeconds * 2;
     room.matchPhase = 'FINISHED';
+    match.setPiece = null;
     match.bannerText = `경기 종료! 최종 스코어 ${match.score[1]} : ${match.score[2]}`;
     match.pauseTimer = 999999;
+    pushEvent(match, 'FULLTIME', null);
     return;
   }
 
-  const ball = match.ball;
+  // 세트피스 타이머 감소 (미입력 시 자동 진행)
+  if (match.setPiece) {
+    match.setPiece.timer -= dt;
+    if (match.setPiece.timer <= 0) {
+      const sp = match.setPiece;
+      const defaultDirX = getAttackDir(match, sp.slot);
+      executeSetPiece(match, sp, sp.type === 'CORNER' ? 'PASS_LOB' : 'PASS_SHORT', defaultDirX, 0, 0.55);
+    }
+  }
+
   if (ball.pickupCooldown > 0) {
     ball.pickupCooldown = Math.max(0, ball.pickupCooldown - dt);
   }
 
-  const inputs = room.inputs || {};
-  const halfSign = match.half === 2 ? -1 : 1;
+  const owner = getPlayerById(match, ball.ownerId);
+  if (owner && (owner.slot === 1 || owner.slot === 2)) {
+    match.stats[owner.slot].possessionSec += dt;
+  }
 
+  // 자유 공일 때 각 팀에서 공에 가장 가까운 비조작 선수 찾기
+  const closestLoose = { 1: null, 2: null };
+  if (!owner && !match.setPiece) {
+    for (const s of [1, 2]) {
+      let bestDist = Infinity;
+      for (let i = 0; i < match.players.length; i++) {
+        const p = match.players[i];
+        if (p.slot !== s || getPlayerRole(p) === 'GK') continue;
+        if (match.controlledPlayerIds[s] === p.id) continue;
+        const d = Math.hypot(p.x - ball.x, p.y - ball.y);
+        if (d < bestDist) {
+          bestDist = d;
+          closestLoose[s] = p.id;
+        }
+      }
+    }
+  }
+
+  const inputs = room.inputs || {};
+
+  // 3. 14명 선수 이동 업데이트
   for (let i = 0; i < match.players.length; i++) {
     const p = match.players[i];
+    const role = getPlayerRole(p);
+    const attackDir = getAttackDir(match, p.slot);
+
     if (p.tackleCooldown > 0) p.tackleCooldown = Math.max(0, p.tackleCooldown - dt);
+    if (p.slideTimer > 0) p.slideTimer = Math.max(0, p.slideTimer - dt);
     if (p.stunTimer > 0) p.stunTimer = Math.max(0, p.stunTimer - dt);
     if (p.boostTimer > 0) p.boostTimer = Math.max(0, p.boostTimer - dt);
+    if (p.skillCooldown > 0) p.skillCooldown = Math.max(0, p.skillCooldown - dt);
+    if (p.gkCooldown > 0) p.gkCooldown = Math.max(0, p.gkCooldown - dt);
 
     const isControlled = match.controlledPlayerIds[p.slot] === p.id;
+    const isSetPieceTaker = match.setPiece && match.setPiece.takerId === p.id;
     const slotInput = inputs[p.slot] || { moveX: 0, moveY: 0, sprint: false, jockey: false };
 
     let desiredVx = 0;
     let desiredVy = 0;
 
-    if ((p.stunTimer || 0) > 0) {
+    if (isSetPieceTaker) {
+      // 세트피스 키커는 제자리에서 조준 방향만 회전
+      const moveLen = Math.hypot(slotInput.moveX, slotInput.moveY);
+      if (moveLen > 0.15) {
+        p.facing = Math.atan2(slotInput.moveY, slotInput.moveX);
+      }
       desiredVx = 0;
       desiredVy = 0;
+      p.stamina = Math.min(100, p.stamina + 12 * dt);
+    } else if ((p.stunTimer || 0) > 0) {
+      desiredVx = 0;
+      desiredVy = 0;
+    } else if ((p.slideTimer || 0) > 0) {
+      // 태클 돌진 중 관성 유지 + 서서히 마찰 감속
+      p.vx *= Math.exp(-3.2 * dt);
+      p.vy *= Math.exp(-3.2 * dt);
+      p.x = clamp(p.x + p.vx * dt, -halfL - 2.0, halfL + 2.0);
+      p.y = clamp(p.y + p.vy * dt, -halfW - 2.0, halfW + 2.0);
+      continue;
     } else if (isControlled) {
       const moveLen = Math.hypot(slotInput.moveX, slotInput.moveY);
       if (moveLen > 0.05) {
-        const canSprint = slotInput.sprint && p.stamina > 5;
-        let maxSpeed = 6.6;
+        const canSprint = slotInput.sprint && p.stamina > 6;
+        let maxSpeed = 6.7;
         if (canSprint) {
-          maxSpeed = 8.9;
-          p.stamina = Math.max(0, p.stamina - 14 * dt);
+          maxSpeed = 9.1;
+          p.stamina = Math.max(0, p.stamina - 13 * dt);
         } else {
           p.stamina = Math.min(100, p.stamina + 8 * dt);
         }
 
-        if ((p.boostTimer || 0) > 0) {
-          maxSpeed *= 1.18;
-        }
-        if (slotInput.jockey) {
-          maxSpeed *= 0.72;
-        }
-        if (ball.ownerId === p.id) {
-          maxSpeed *= 0.93;
-        }
+        if ((p.boostTimer || 0) > 0) maxSpeed *= 1.18;
+        if (slotInput.jockey) maxSpeed *= 0.72;
+        if (ball.ownerId === p.id) maxSpeed *= 0.93;
 
         desiredVx = (slotInput.moveX / moveLen) * maxSpeed;
         desiredVy = (slotInput.moveY / moveLen) * maxSpeed;
         p.facing = Math.atan2(desiredVy, desiredVx);
       } else {
-        p.stamina = Math.min(100, p.stamina + 11 * dt);
+        p.stamina = Math.min(100, p.stamina + 12 * dt);
       }
-    } else if (p.position === 'GK') {
-      const goalX = (p.slot === 1 ? -halfL + 2.2 : halfL - 2.2) * halfSign;
-      const goalY = clamp(ball.y * 0.55, -match.pitch.goalWidth * 0.42, match.pitch.goalWidth * 0.42);
-      const dx = goalX - p.x;
-      const dy = goalY - p.y;
+    } else if (role === 'GK') {
+      const gkGoal = computeGoalkeeperTarget(match, p, attackDir, ball);
+      const dx = gkGoal.tx - p.x;
+      const dy = gkGoal.ty - p.y;
       const dist = Math.hypot(dx, dy);
-      if (dist > 0.25) {
-        const spd = Math.min(5.6, dist * 4.0);
+      if (dist > 0.22) {
+        const spd = Math.min(gkGoal.speed, dist * 5.2);
         desiredVx = (dx / dist) * spd;
         desiredVy = (dy / dist) * spd;
       }
       p.facing = Math.atan2(ball.y - p.y, ball.x - p.x);
       p.stamina = Math.min(100, p.stamina + 10 * dt);
     } else {
-      const attackDir = (p.slot === 1 ? 1 : -1) * halfSign;
-      const ballShiftX = clamp(ball.x * 0.32, -11, 11);
-      const ballShiftY = clamp(ball.y * 0.25, -6, 6);
-      const boostForward = (p.boostTimer || 0) > 0 ? attackDir * 7.5 : 0;
-
-      const targetX = clamp(p.anchorX * halfSign + ballShiftX + boostForward, -halfL + 3, halfL - 3);
-      const targetY = clamp(p.anchorY * halfSign + ballShiftY, -halfW + 2.5, halfW - 2.5);
-
-      const dx = targetX - p.x;
-      const dy = targetY - p.y;
+      const aiGoal = computeFieldAiTarget(match, p, role, attackDir, owner, closestLoose[p.slot]);
+      const dx = aiGoal.tx - p.x;
+      const dy = aiGoal.ty - p.y;
       const dist = Math.hypot(dx, dy);
-      if (dist > 0.6) {
-        const spd = (p.boostTimer || 0) > 0 ? 7.6 : Math.min(5.4, dist * 2.2);
+      if (dist > 0.5 && aiGoal.speed > 0) {
+        const spd = Math.min(aiGoal.speed, dist * 2.8);
         desiredVx = (dx / dist) * spd;
         desiredVy = (dy / dist) * spd;
         p.facing = Math.atan2(desiredVy, desiredVx);
@@ -365,99 +1163,177 @@ function stepMatch(match, room, dt) {
       p.stamina = Math.min(100, p.stamina + 10 * dt);
     }
 
-    const accel = (p.tackleCooldown || 0) > 0.45 ? 3.5 : 14.0;
+    const accel = 15.0;
     const blend = 1 - Math.exp(-accel * dt);
     p.vx += (desiredVx - p.vx) * blend;
     p.vy += (desiredVy - p.vy) * blend;
 
-    p.x = clamp(p.x + p.vx * dt, -halfL - 1.5, halfL + 1.5);
-    p.y = clamp(p.y + p.vy * dt, -halfW - 1.5, halfW + 1.5);
+    p.x = clamp(p.x + p.vx * dt, -halfL - 2.0, halfL + 2.0);
+    p.y = clamp(p.y + p.vy * dt, -halfW - 2.0, halfW + 2.0);
   }
 
-  const owner = getPlayerById(match, ball.ownerId);
+  // 선수 간 충돌 분리 (겹침 방지 & 몸싸움)
+  resolvePlayerCollisions(match);
+
+  // 4. 공 물리 및 골키퍼 선방·소유권 처리
+  if (match.setPiece) {
+    // 세트피스 대기 중에는 공 고정
+    ball.x = match.setPiece.x;
+    ball.y = match.setPiece.y;
+    ball.z = 0;
+    ball.vx = 0;
+    ball.vy = 0;
+    ball.vz = 0;
+    return;
+  }
+
   if (owner) {
-    const dribbleOffset = 0.58;
-    ball.x = owner.x + Math.cos(owner.facing) * dribbleOffset;
-    ball.y = owner.y + Math.sin(owner.facing) * dribbleOffset;
+    // 드리블 중: 달리는 속도에 따라 공을 발앞 약간 앞쪽에 유지
+    const speed = Math.hypot(owner.vx, owner.vy);
+    const dribbleOffset = speed > 7.5 ? 0.72 : 0.56;
+    const targetBx = owner.x + Math.cos(owner.facing) * dribbleOffset;
+    const targetBy = owner.y + Math.sin(owner.facing) * dribbleOffset;
+    ball.x += (targetBx - ball.x) * Math.min(1, 24 * dt);
+    ball.y += (targetBy - ball.y) * Math.min(1, 24 * dt);
     ball.z = 0;
     ball.vx = owner.vx;
     ball.vy = owner.vy;
     ball.vz = 0;
-  } else {
-    if (ball.spin) {
-      const speed = Math.hypot(ball.vx, ball.vy);
-      if (speed > 2) {
-        const perpX = -ball.vy / speed;
-        const perpY = ball.vx / speed;
-        ball.vx += perpX * ball.spin * dt;
-        ball.vy += perpY * ball.spin * dt;
-      }
-      ball.spin *= Math.exp(-1.4 * dt);
-    }
 
-    ball.x += ball.vx * dt;
-    ball.y += ball.vy * dt;
-
-    if (ball.z > 0 || ball.vz !== 0) {
-      ball.z += ball.vz * dt;
-      ball.vz -= GRAVITY * dt;
-      if (ball.z <= 0) {
-        ball.z = 0;
-        if (Math.abs(ball.vz) > 1.8) {
-          ball.vz = -ball.vz * 0.52;
-        } else {
-          ball.vz = 0;
-        }
+    // 골키퍼가 공을 너무 오래 잡고 있으면 자동으로 동료에게 전개
+    if (getPlayerRole(owner) === 'GK') {
+      owner.gkHoldTimer = (owner.gkHoldTimer || 1.6) - dt;
+      if (owner.gkHoldTimer <= 0) {
+        const attackDir = getAttackDir(match, owner.slot);
+        handlePlayerAction(match, owner.slot, {
+          type: 'PASS_SHORT',
+          dirX: attackDir,
+          dirY: (owner.y > 0 ? -0.3 : 0.3),
+          power: 0.5
+        });
       }
     }
+    return;
+  }
 
-    const friction = ball.z > 0 ? 0.35 : 1.55;
-    const damp = Math.exp(-friction * dt);
-    ball.vx *= damp;
-    ball.vy *= damp;
-    if (Math.hypot(ball.vx, ball.vy) < 0.08) {
-      ball.vx = 0;
-      ball.vy = 0;
+  // 자유 공 물리: 마그누스(감아차기) + 중력 + 바운드 + 마찰
+  if (ball.spin) {
+    const speed = Math.hypot(ball.vx, ball.vy);
+    if (speed > 2) {
+      const perpX = -ball.vy / speed;
+      const perpY = ball.vx / speed;
+      ball.vx += perpX * ball.spin * dt;
+      ball.vy += perpY * ball.spin * dt;
+    }
+    ball.spin *= Math.exp(-1.35 * dt);
+  }
+
+  ball.x += ball.vx * dt;
+  ball.y += ball.vy * dt;
+
+  if (ball.z > 0 || ball.vz !== 0) {
+    ball.z += ball.vz * dt;
+    ball.vz -= GRAVITY * dt;
+    if (ball.z <= 0) {
+      ball.z = 0;
+      if (Math.abs(ball.vz) > 1.7) {
+        ball.vz = -ball.vz * 0.54;
+      } else {
+        ball.vz = 0;
+      }
+    }
+  }
+
+  const friction = ball.z > 0 ? 0.32 : 1.5;
+  const damp = Math.exp(-friction * dt);
+  ball.vx *= damp;
+  ball.vy *= damp;
+  if (Math.hypot(ball.vx, ball.vy) < 0.08) {
+    ball.vx = 0;
+    ball.vy = 0;
+  }
+
+  // 골대 기둥 / 크로스바 충돌 처리
+  resolveGoalpostCollisions(match);
+
+  // 자유 공 트래핑 / 골키퍼 선방·튕겨내기 판정
+  if ((ball.pickupCooldown || 0) <= 0 && ball.z < 2.25) {
+    const ballSpeed = Math.hypot(ball.vx, ball.vy);
+    let closestPlayer = null;
+    let closestDist = Infinity;
+
+    for (let i = 0; i < match.players.length; i++) {
+      const p = match.players[i];
+      if ((p.stunTimer || 0) > 0) continue;
+      const isGk = getPlayerRole(p) === 'GK';
+      if (isGk && (p.gkCooldown || 0) > 0) continue;
+      if (!isGk && ball.z >= 1.35) continue;
+
+      const reach = isGk ? (ballSpeed > 15 ? GK_REACH_DIVE : GK_REACH_NORMAL) : CONTROL_DIST;
+      const d = Math.hypot(p.x - ball.x, p.y - ball.y);
+      if (d <= reach && d < closestDist) {
+        closestDist = d;
+        closestPlayer = p;
+      }
     }
 
-    if ((ball.pickupCooldown || 0) <= 0 && ball.z < 1.35) {
-      let closestPlayer = null;
-      let closestDist = CONTROL_DIST;
+    if (closestPlayer) {
+      const isGk = getPlayerRole(closestPlayer) === 'GK';
+      const isFastIncomingShot = isGk && ball.isShot && ball.shotFromSlot !== closestPlayer.slot && ballSpeed > 19.5;
 
-      for (let i = 0; i < match.players.length; i++) {
-        const p = match.players[i];
-        if ((p.stunTimer || 0) > 0) continue;
-        const reach = p.position === 'GK' ? 1.35 : CONTROL_DIST;
-        const d = Math.hypot(p.x - ball.x, p.y - ball.y);
-        if (d <= reach && d < closestDist) {
-          closestDist = d;
-          closestPlayer = p;
-        }
-      }
-
-      if (closestPlayer) {
+      if (isFastIncomingShot) {
+        // 강한 슈팅 -> 골키퍼가 몸을 날려 바깥쪽·옆으로 튕겨냄 (리바운드/코너킥 연출)
+        const attackDir = getAttackDir(match, closestPlayer.slot);
+        const wideSign = ball.y >= closestPlayer.y ? 1 : -1;
+        ball.vx = attackDir * (6.5 + Math.random() * 5.0);
+        ball.vy = wideSign * (7.0 + Math.random() * 4.5);
+        ball.vz = 2.2 + Math.random() * 2.0;
+        ball.spin = 0;
+        ball.pickupCooldown = 0.16;
+        ball.isShot = false;
+        ball.shotFromSlot = null;
+        closestPlayer.gkCooldown = 0.45;
+        match.lastTouchSlot = closestPlayer.slot;
+        showTempBanner(match, '슈퍼 세이브!!', 1.1);
+        pushEvent(match, 'SAVE', closestPlayer.slot);
+      } else {
+        // 안정적인 트래핑 또는 골키퍼 캐치
         ball.ownerId = closestPlayer.id;
         ball.vx = 0;
         ball.vy = 0;
         ball.vz = 0;
         ball.spin = 0;
-        if (closestPlayer.position !== 'GK') {
+        if (isGk && ball.isShot && ball.shotFromSlot !== closestPlayer.slot) {
+          showTempBanner(match, '골키퍼 선방!', 0.9);
+          pushEvent(match, 'SAVE', closestPlayer.slot);
+        }
+        ball.isShot = false;
+        ball.shotFromSlot = null;
+        match.lastTouchSlot = closestPlayer.slot;
+
+        if (isGk) {
+          closestPlayer.gkHoldTimer = 1.6;
+        } else {
           match.controlledPlayerIds[closestPlayer.slot] = closestPlayer.id;
         }
       }
     }
   }
 
-  const goalHalfW = pitch.goalWidth * 0.5;
-  const inGoalMouth = Math.abs(ball.y) <= goalHalfW && ball.z <= 2.2;
+  // 5. 득점 및 세트피스(스로인 · 코너킥 · 골킥) 판정
+  const inGoalMouth = Math.abs(ball.y) <= goalHalfW - 0.1 && ball.z <= GOAL_HEIGHT;
 
   if (ball.x < -halfL - BALL_RADIUS && inGoalMouth) {
     const scoringSlot = match.half === 1 ? 2 : 1;
     const concededSlot = scoringSlot === 1 ? 2 : 1;
     match.score[scoringSlot] += 1;
     match.bannerText = `GOAL!! ${match.teams[scoringSlot].name} 득점!`;
-    match.pauseTimer = 2.4;
+    match.tempBannerTimer = 0;
+    match.pauseTimer = 2.5;
+    match.goalNetActive = true;
+    ball.ownerId = null;
     match.pendingReset = { type: 'KICKOFF', slot: concededSlot };
+    pushEvent(match, 'GOAL', scoringSlot);
     return;
   }
 
@@ -466,17 +1342,35 @@ function stepMatch(match, room, dt) {
     const concededSlot = scoringSlot === 1 ? 2 : 1;
     match.score[scoringSlot] += 1;
     match.bannerText = `GOAL!! ${match.teams[scoringSlot].name} 득점!`;
-    match.pauseTimer = 2.4;
+    match.tempBannerTimer = 0;
+    match.pauseTimer = 2.5;
+    match.goalNetActive = true;
+    ball.ownerId = null;
     match.pendingReset = { type: 'KICKOFF', slot: concededSlot };
+    pushEvent(match, 'GOAL', scoringSlot);
     return;
   }
 
-  if (Math.abs(ball.y) > halfW + 0.4 || Math.abs(ball.x) > halfL + 0.4) {
-    const safeX = clamp(ball.x, -halfL + 2.2, halfL - 2.2);
-    const safeY = clamp(ball.y, -halfW + 1.5, halfW - 1.5);
-    match.bannerText = 'OUT OF PLAY · 경기 재개';
-    match.pauseTimer = 1.0;
-    match.pendingReset = { type: 'RESTART', x: safeX, y: safeY };
+  // 골라인 이탈 -> 수비 팀 마지막 터치면 코너킥, 공격 팀 실축이면 골킥
+  if (Math.abs(ball.x) > halfL + BALL_RADIUS) {
+    const isLeftGoal = ball.x < 0;
+    const defendingSlot = isLeftGoal
+      ? (match.half === 1 ? 1 : 2)
+      : (match.half === 1 ? 2 : 1);
+    const attackingSlot = defendingSlot === 1 ? 2 : 1;
+
+    if (match.lastTouchSlot === defendingSlot) {
+      setupSetPiece(match, 'CORNER', attackingSlot, ball.x, ball.y);
+    } else {
+      setupSetPiece(match, 'GOAL_KICK', defendingSlot, ball.x, ball.y);
+    }
+    return;
+  }
+
+  // 터치라인(상하) 이탈 -> 스로인
+  if (Math.abs(ball.y) > halfW + BALL_RADIUS) {
+    const awardedSlot = match.lastTouchSlot === 1 ? 2 : 1;
+    setupSetPiece(match, 'THROW_IN', awardedSlot, ball.x, ball.y);
   }
 }
 
