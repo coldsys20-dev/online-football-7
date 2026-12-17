@@ -1,468 +1,344 @@
-(function (global) {
-  'use strict';
+// ONLINE FOOTBALL 7 — 독립형 경량 2D 경기장 렌더러 (호환 안전 버전)
+(function () {
+  const clamp = (v, min, max) => (v < min ? min : v > max ? max : v);
+  const pickColor = (team, fallback) =>
+    (team && (team.primaryColor || team.kitColor || team.color || team.jerseyColor)) || fallback;
 
-  class MatchRenderer {
-    constructor(canvas, camera) {
-      this.canvas = canvas;
-      this.ctx = canvas.getContext('2d', { alpha: false });
-      this.camera = camera;
-
-      this.dpr = 1;
-      this.width = 960;
-      this.height = 540;
-      this.showPlayerNames = true;
-
-      // 크롬북 성능 최적화를 위한 오프스크린 경기장 캐시 캔버스
-      this.pitchCache = document.createElement('canvas');
-      this.pitchCacheCtx = this.pitchCache.getContext('2d', { alpha: false });
-      this.cacheDirty = true;
-      this.lastCamX = NaN;
-      this.lastCamY = NaN;
-      this.lastCamZoom = NaN;
-      this.lastFlip = false;
-
-      // Zero-Allocation 재사용 버퍼
-      this._p1 = { sx: 0, sy: 0, scale: 1 };
-      this._p2 = { sx: 0, sy: 0, scale: 1 };
-      this._p3 = { sx: 0, sy: 0, scale: 1 };
-      this._p4 = { sx: 0, sy: 0, scale: 1 };
-      this._sortedPlayers = [];
+  class OF7Renderer {
+    constructor(canvas) {
+      this.canvas = canvas || document.getElementById('pitchCanvas');
+      this.ctx = this.canvas ? this.canvas.getContext('2d') : null;
+      this.showNames = true;
+      this.camX = 0;
+      this.camY = 0;
+      this.camScale = 0;
+      this.lastTime = 0;
     }
 
-    setShowPlayerNames(flag) {
-      this.showPlayerNames = Boolean(flag);
+    setShowNames(flag) {
+      this.showNames = Boolean(flag);
     }
 
-    resize(containerWidth, containerHeight) {
-      // 크롬북 Celeron N5100 성능 보호를 위해 DPR 상한을 1.5로 제한
-      this.dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-      this.width = Math.max(320, Math.floor(containerWidth));
-      this.height = Math.max(240, Math.floor(containerHeight));
-
-      this.canvas.width = Math.floor(this.width * this.dpr);
-      this.canvas.height = Math.floor(this.height * this.dpr);
-      this.canvas.style.width = `${this.width}px`;
-      this.canvas.style.height = `${this.height}px`;
-
-      this.pitchCache.width = this.canvas.width;
-      this.pitchCache.height = this.canvas.height;
-
-      this.camera.resize(this.width, this.height);
-      this.cacheDirty = true;
+    resize(w, h, dpr) {
+      if (!this.canvas) return;
+      const safeDpr = Math.min(Math.max(Number(dpr) || window.devicePixelRatio || 1, 1), 2);
+      const cw = Math.max(200, Math.round(Number(w) || 800));
+      const ch = Math.max(150, Math.round(Number(h) || 450));
+      const tw = Math.round(cw * safeDpr);
+      const th = Math.round(ch * safeDpr);
+      if (this.canvas.width !== tw || this.canvas.height !== th) {
+        this.canvas.width = tw;
+        this.canvas.height = th;
+      }
     }
 
-    render(matchState, mySlot) {
-      if (!matchState) return;
+    _syncSize() {
+      const parent = this.canvas.parentElement || this.canvas;
+      const rect = parent.getBoundingClientRect();
+      const w = Math.round(rect.width) || parent.clientWidth || 800;
+      const h = Math.round(rect.height) || parent.clientHeight || 450;
+      const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), 2);
+      const tw = Math.max(200, Math.round(w * dpr));
+      const th = Math.max(150, Math.round(h * dpr));
+      if (this.canvas.width !== tw || this.canvas.height !== th) {
+        this.canvas.width = tw;
+        this.canvas.height = th;
+      }
+      return { w, h, dpr };
+    }
 
+    render(snap, arg2, arg3) {
+      if (!this.canvas) this.canvas = document.getElementById('pitchCanvas');
+      if (!this.canvas) return;
+      if (!this.ctx) this.ctx = this.canvas.getContext('2d');
       const ctx = this.ctx;
-      const cam = this.camera;
+      if (!ctx) return;
 
-      // 카메라 이동·배율 변경 시에만 오프스크린 경기장 캐시 재구성
-      if (
-        this.cacheDirty ||
-        Math.abs(cam.x - this.lastCamX) > 0.002 ||
-        Math.abs(cam.y - this.lastCamY) > 0.002 ||
-        Math.abs(cam.zoom - this.lastCamZoom) > 0.0005 ||
-        cam.flipSides !== this.lastFlip
-      ) {
-        this._rebuildPitchCache(matchState.pitch);
-        this.lastCamX = cam.x;
-        this.lastCamY = cam.y;
-        this.lastCamZoom = cam.zoom;
-        this.lastFlip = cam.flipSides;
-        this.cacheDirty = false;
+      let opts = {};
+      if (arg3 && typeof arg3 === 'object') opts = arg3;
+      else if (arg2 && typeof arg2 === 'object' && ('mySlot' in arg2 || 'cameraMode' in arg2 || 'showNames' in arg2 || 'flipSides' in arg2)) {
+        opts = arg2;
       }
 
-      // 1. 캐싱된 경기장 배경 복사
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.drawImage(this.pitchCache, 0, 0);
+      const { w, h, dpr } = this._syncSize();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      // 논리 픽셀 좌표계 복원
-      ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      // 배경
+      ctx.fillStyle = '#0d2b1c';
+      ctx.fillRect(0, 0, w, h);
 
-      // 2. Y축 깊이 정렬 후 14명 선수 렌더링
-      const players = matchState.players || [];
-      this._sortedPlayers.length = players.length;
-      for (let i = 0; i < players.length; i++) {
-        this._sortedPlayers[i] = players[i];
-      }
-      const dir = cam.flipSides ? -1 : 1;
-      this._sortedPlayers.sort((a, b) => a.y * dir - b.y * dir);
-
-      const myControlledId = matchState.controlledPlayerIds
-        ? matchState.controlledPlayerIds[mySlot]
-        : null;
-      const oppSlot = mySlot === 1 ? 2 : 1;
-      const oppControlledId = matchState.controlledPlayerIds
-        ? matchState.controlledPlayerIds[oppSlot]
-        : null;
-      const ballOwnerId = matchState.ball ? matchState.ball.ownerId : null;
-
-      for (let i = 0; i < this._sortedPlayers.length; i++) {
-        const player = this._sortedPlayers[i];
-        const teamInfo = matchState.teams[player.slot];
-        const isMyControlled = player.id === myControlledId;
-        const isOppControlled = player.id === oppControlledId;
-        const hasBall = player.id === ballOwnerId;
-
-        this._drawPlayer(ctx, player, teamInfo, isMyControlled, isOppControlled, hasBall);
+      if (!snap) {
+        ctx.fillStyle = '#e2e8f0';
+        ctx.font = 'bold 16px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('경기 데이터 대기 중...', w * 0.5, h * 0.5);
+        return;
       }
 
-      // 3. 공 렌더링
-      if (matchState.ball) {
-        this._drawBall(ctx, matchState.ball);
-      }
-    }
+      const now = performance.now();
+      const dt = this.lastTime ? Math.min((now - this.lastTime) / 1000, 0.05) : 0.016;
+      this.lastTime = now;
 
-    _rebuildPitchCache(pitch) {
-      const ctx = this.pitchCacheCtx;
-      const cam = this.camera;
+      const rp = snap.pitch || {};
+      const pitch = {
+        length: Number(rp.length) > 10 ? Number(rp.length) : 68,
+        width: Number(rp.width) > 10 ? Number(rp.width) : 44,
+        goalWidth: Number(rp.goalWidth) > 2 ? Number(rp.goalWidth) : 9
+      };
       const halfL = pitch.length * 0.5;
       const halfW = pitch.width * 0.5;
+      const flip = Boolean(opts.flipSides);
+      const cameraMode = opts.cameraMode === 'full' ? 'full' : 'broadcast';
+      const showNames = typeof opts.showNames === 'boolean' ? opts.showNames : this.showNames;
 
-      ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      const fit = Math.min((w - 56) / (pitch.length + 6), (h - 44) / (pitch.width + 5));
+      const safeFit = Number.isFinite(fit) && fit > 1 ? fit : 10;
+      const targetScale = cameraMode === 'broadcast' ? safeFit * 1.24 : safeFit;
 
-      // 외곽 스타디움 배경
-      ctx.fillStyle = '#0f291e';
-      ctx.fillRect(0, 0, this.width, this.height);
+      const bxW = Number.isFinite(Number(snap.ball?.x)) ? Number(snap.ball.x) : 0;
+      const byW = Number.isFinite(Number(snap.ball?.y)) ? Number(snap.ball.y) : 0;
+      const tx = cameraMode === 'broadcast' ? clamp((flip ? -bxW : bxW) * 0.36, -halfL * 0.34, halfL * 0.34) : 0;
+      const ty = cameraMode === 'broadcast' ? clamp((flip ? -byW : byW) * 0.28, -halfW * 0.25, halfW * 0.25) : 0;
 
-      // 잔디 여백 영역
-      const bgTL = cam.worldToScreen(-halfL - 3.5, -halfW - 2.5, this._p1);
-      const bgTR = cam.worldToScreen(halfL + 3.5, -halfW - 2.5, this._p2);
-      const bgBR = cam.worldToScreen(halfL + 3.5, halfW + 2.5, this._p3);
-      const bgBL = cam.worldToScreen(-halfL - 3.5, halfW + 2.5, this._p4);
+      const k = 1 - Math.exp(-8 * dt);
+      if (this.camScale <= 0 || !Number.isFinite(this.camScale)) {
+        this.camScale = targetScale;
+        this.camX = tx;
+        this.camY = ty;
+      } else {
+        this.camScale += (targetScale - this.camScale) * k;
+        this.camX += (tx - this.camX) * k;
+        this.camY += (ty - this.camY) * k;
+      }
+
+      const sc = this.camScale;
+      const toSX = (wx) => w * 0.5 + (((flip ? -wx : wx) - this.camX) * sc);
+      const toSY = (wy) => h * 0.5 + (((flip ? -wy : wy) - this.camY) * sc);
+
+      const left = toSX(-halfL);
+      const right = toSX(halfL);
+      const top = toSY(-halfW);
+      const bottom = toSY(halfW);
+      const fw = right - left;
+      const fh = bottom - top;
+      const mx = toSX(0);
+      const my = toSY(0);
+
+      // 외곽 잔디 여백
+      const apron = 2.6 * sc;
+      ctx.fillStyle = '#125027';
+      ctx.fillRect(left - apron, top - apron, fw + apron * 2, fh + apron * 2);
+
+      // 잔디 줄무늬
+      const stripes = 12;
+      const sw = fw / stripes;
+      for (let i = 0; i < stripes; i++) {
+        ctx.fillStyle = i % 2 === 0 ? '#1d7e3f' : '#187036';
+        ctx.fillRect(left + i * sw, top, sw + 0.6, fh);
+      }
+
+      // 경기장 흰 라인
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.9)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(left, top, fw, fh);
 
       ctx.beginPath();
-      ctx.moveTo(bgTL.sx, bgTL.sy);
-      ctx.lineTo(bgTR.sx, bgTR.sy);
-      ctx.lineTo(bgBR.sx, bgBR.sy);
-      ctx.lineTo(bgBL.sx, bgBL.sy);
-      ctx.closePath();
-      ctx.fillStyle = '#1b5e36';
+      ctx.moveTo(mx, top);
+      ctx.lineTo(mx, bottom);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(mx, my, 6.2 * sc, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath();
+      ctx.arc(mx, my, Math.max(2.6, 0.34 * sc), 0, Math.PI * 2);
       ctx.fill();
 
-      // 잔디 스트라이프 (10개 구간)
-      const stripeCount = 10;
-      const stripeWidth = pitch.length / stripeCount;
-      for (let i = 0; i < stripeCount; i++) {
-        const x0 = -halfL + i * stripeWidth;
-        const x1 = x0 + stripeWidth;
-        const tl = cam.worldToScreen(x0, -halfW, this._p1);
-        const tr = cam.worldToScreen(x1, -halfW, this._p2);
-        const br = cam.worldToScreen(x1, halfW, this._p3);
-        const bl = cam.worldToScreen(x0, halfW, this._p4);
+      // 페널티 박스 / 골 에어리어 / 페널티 스팟
+      const penL = 10.5 * sc;
+      const penH = 21 * sc;
+      const gaL = 4.2 * sc;
+      const gaH = 12 * sc;
+      ctx.strokeRect(left, my - penH * 0.5, penL, penH);
+      ctx.strokeRect(right - penL, my - penH * 0.5, penL, penH);
+      ctx.strokeRect(left, my - gaH * 0.5, gaL, gaH);
+      ctx.strokeRect(right - gaL, my - gaH * 0.5, gaL, gaH);
 
+      ctx.beginPath();
+      ctx.arc(left + 7.2 * sc, my, Math.max(2, 0.25 * sc), 0, Math.PI * 2);
+      ctx.arc(right - 7.2 * sc, my, Math.max(2, 0.25 * sc), 0, Math.PI * 2);
+      ctx.fill();
+
+      // 코너 아크
+      const cR = 1.2 * sc;
+      ctx.beginPath(); ctx.arc(left, top, cR, 0, Math.PI * 0.5); ctx.stroke();
+      ctx.beginPath(); ctx.arc(right, top, cR, Math.PI * 0.5, Math.PI); ctx.stroke();
+      ctx.beginPath(); ctx.arc(right, bottom, cR, Math.PI, Math.PI * 1.5); ctx.stroke();
+      ctx.beginPath(); ctx.arc(left, bottom, cR, Math.PI * 1.5, Math.PI * 2); ctx.stroke();
+
+      // 골대 그물
+      const gh = pitch.goalWidth * 0.5;
+      const gd = 1.9 * sc;
+      const gyT = toSY(-gh);
+      const gyH = toSY(gh) - gyT;
+      const drawNet = (gx) => {
+        ctx.fillStyle = 'rgba(248, 250, 252, 0.14)';
+        ctx.fillRect(gx, gyT, gd, gyH);
+        ctx.strokeStyle = 'rgba(248, 250, 252, 0.28)';
+        ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.moveTo(tl.sx, tl.sy);
-        ctx.lineTo(tr.sx, tr.sy);
-        ctx.lineTo(br.sx, br.sy);
-        ctx.lineTo(bl.sx, bl.sy);
-        ctx.closePath();
-        ctx.fillStyle = i % 2 === 0 ? '#237a45' : '#28854c';
+        for (let r = 1; r < 5; r++) {
+          const y = gyT + (gyH * r) / 5;
+          ctx.moveTo(gx, y);
+          ctx.lineTo(gx + gd, y);
+        }
+        ctx.moveTo(gx + gd * 0.5, gyT);
+        ctx.lineTo(gx + gd * 0.5, gyT + gyH);
+        ctx.stroke();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2.4;
+        ctx.strokeRect(gx, gyT, gd, gyH);
+      };
+      drawNet(left - gd);
+      drawNet(right);
+
+      // 세트피스 강조 원
+      if (snap.setPiece) {
+        ctx.strokeStyle = 'rgba(253, 224, 71, 0.85)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(toSX(bxW), toSY(byW), Math.max(10, (1.1 + Math.sin(now * 0.008) * 0.28) * sc), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // 선수 렌더링
+      const homeColor = pickColor(snap.teams?.[1], '#2563eb');
+      const awayColor = pickColor(snap.teams?.[2], '#ef4444');
+      const me = opts.mySlot === 2 ? 2 : 1;
+      const myCtrlId = snap.controlledPlayerIds?.[me];
+      const oppCtrlId = snap.controlledPlayerIds?.[me === 1 ? 2 : 1];
+      const bob = Math.sin(now * 0.008) * 2;
+      const players = Array.isArray(snap.players)
+        ? snap.players.slice().sort((a, b) => (Number(a.y) || 0) - (Number(b.y) || 0))
+        : [];
+
+      for (let i = 0; i < players.length; i++) {
+        const p = players[i];
+        const px = Number(p.x);
+        const py = Number(p.y);
+        if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+
+        const sx = toSX(px);
+        const sy = toSY(py);
+        const pr = Math.max(8.5, 0.62 * sc);
+        const isMe = p.id === myCtrlId;
+        const isOpp = p.id === oppCtrlId;
+        const isGk = String(p.position || '').toUpperCase() === 'GK';
+
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.3)';
+        ctx.beginPath();
+        ctx.ellipse(sx, sy + pr * 0.72, pr * 0.92, pr * 0.42, 0, 0, Math.PI * 2);
         ctx.fill();
-      }
 
-      // 경기장 라인 스타일
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.88)';
-      ctx.lineWidth = Math.max(1.5, 2 * cam.zoom);
+        if (isMe) {
+          ctx.strokeStyle = '#fde047';
+          ctx.lineWidth = 2.6;
+          ctx.beginPath();
+          ctx.arc(sx, sy, pr + 4.5, 0, Math.PI * 2);
+          ctx.stroke();
 
-      // 1) 외곽선 (터치라인 + 골라인)
-      this._strokeQuad(ctx, -halfL, -halfW, halfL, halfW);
+          const tip = sy - pr - 7 + bob;
+          ctx.fillStyle = '#fde047';
+          ctx.beginPath();
+          ctx.moveTo(sx, tip);
+          ctx.lineTo(sx - 5.5, tip - 8);
+          ctx.lineTo(sx + 5.5, tip - 8);
+          ctx.closePath();
+          ctx.fill();
+        } else if (isOpp) {
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(sx, sy, pr + 3.2, 0, Math.PI * 2);
+          ctx.stroke();
+        }
 
-      // 2) 중앙선
-      this._strokeLine(ctx, 0, -halfW, 0, halfW);
+        const ang = (Number(p.facing) || 0) + (flip ? Math.PI : 0);
+        ctx.fillStyle = isMe ? '#fde047' : 'rgba(255, 255, 255, 0.85)';
+        ctx.beginPath();
+        ctx.arc(sx + Math.cos(ang) * (pr + 2), sy + Math.sin(ang) * (pr + 2), 2.6, 0, Math.PI * 2);
+        ctx.fill();
 
-      // 3) 중앙 원 및 센터 스폿
-      this._strokeWorldCircle(ctx, 0, 0, pitch.centerCircleRadius, 40);
-      this._fillWorldSpot(ctx, 0, 0, 3);
+        ctx.fillStyle = p.slot === 1 ? homeColor : awayColor;
+        ctx.beginPath();
+        ctx.arc(sx, sy, pr, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = isGk ? '#fbbf24' : '#ffffff';
+        ctx.lineWidth = isGk ? 2.5 : 1.6;
+        ctx.stroke();
 
-      // 4) 페널티 구역, 골 에어리어, 페널티 스폿 및 아크
-      const penHalfW = pitch.penaltyAreaWidth * 0.5;
-      const goalAreaHalfW = pitch.goalAreaWidth * 0.5;
+        ctx.fillStyle = '#ffffff';
+        ctx.font = `bold ${Math.max(9, Math.round(pr * 0.96))}px system-ui, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(p.number ?? ''), sx, sy + 0.5);
 
-      // 왼쪽 진영
-      this._strokeQuad(ctx, -halfL, -penHalfW, -halfL + pitch.penaltyAreaDepth, penHalfW);
-      this._strokeQuad(ctx, -halfL, -goalAreaHalfW, -halfL + pitch.goalAreaDepth, goalAreaHalfW);
-      this._fillWorldSpot(ctx, -halfL + pitch.penaltySpotDist, 0, 2.5);
-      this._strokePenaltyArc(ctx, -halfL + pitch.penaltySpotDist, 0, pitch.centerCircleRadius, -halfL + pitch.penaltyAreaDepth, true);
+        if (isMe) {
+          const sr = clamp((Number(p.stamina) || 0) / 100, 0, 1);
+          const bw = pr * 2.1;
+          const by = sy + pr + (showNames ? 18 : 5);
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+          ctx.fillRect(sx - bw * 0.5, by, bw, 4);
+          ctx.fillStyle = sr > 0.45 ? '#22c55e' : sr > 0.2 ? '#facc15' : '#ef4444';
+          ctx.fillRect(sx - bw * 0.5, by, bw * sr, 4);
+        }
 
-      // 오른쪽 진영
-      this._strokeQuad(ctx, halfL - pitch.penaltyAreaDepth, -penHalfW, halfL, penHalfW);
-      this._strokeQuad(ctx, halfL - pitch.goalAreaDepth, -goalAreaHalfW, halfL, goalAreaHalfW);
-      this._fillWorldSpot(ctx, halfL - pitch.penaltySpotDist, 0, 2.5);
-      this._strokePenaltyArc(ctx, halfL - pitch.penaltySpotDist, 0, pitch.centerCircleRadius, halfL - pitch.penaltyAreaDepth, false);
-
-      // 5) 코너 구역 4곳
-      const r = pitch.cornerArcRadius;
-      this._strokeWorldArc(ctx, -halfL, -halfW, r, 0, Math.PI * 0.5);
-      this._strokeWorldArc(ctx, halfL, -halfW, r, Math.PI * 0.5, Math.PI);
-      this._strokeWorldArc(ctx, halfL, halfW, r, Math.PI, Math.PI * 1.5);
-      this._strokeWorldArc(ctx, -halfL, halfW, r, Math.PI * 1.5, Math.PI * 2);
-
-      // 6) 양쪽 골대
-      this._drawGoal(ctx, -halfL, pitch.goalWidth, pitch.goalDepth, true);
-      this._drawGoal(ctx, halfL, pitch.goalWidth, pitch.goalDepth, false);
-    }
-
-    _strokeLine(ctx, x1, y1, x2, y2) {
-      const a = this.camera.worldToScreen(x1, y1, this._p1);
-      const b = this.camera.worldToScreen(x2, y2, this._p2);
-      ctx.beginPath();
-      ctx.moveTo(a.sx, a.sy);
-      ctx.lineTo(b.sx, b.sy);
-      ctx.stroke();
-    }
-
-    _strokeQuad(ctx, xMin, yMin, xMax, yMax) {
-      const tl = this.camera.worldToScreen(xMin, yMin, this._p1);
-      const tr = this.camera.worldToScreen(xMax, yMin, this._p2);
-      const br = this.camera.worldToScreen(xMax, yMax, this._p3);
-      const bl = this.camera.worldToScreen(xMin, yMax, this._p4);
-
-      ctx.beginPath();
-      ctx.moveTo(tl.sx, tl.sy);
-      ctx.lineTo(tr.sx, tr.sy);
-      ctx.lineTo(br.sx, br.sy);
-      ctx.lineTo(bl.sx, bl.sy);
-      ctx.closePath();
-      ctx.stroke();
-    }
-
-    _strokeWorldCircle(ctx, cx, cy, radius, segments) {
-      ctx.beginPath();
-      for (let i = 0; i <= segments; i++) {
-        const theta = (i / segments) * Math.PI * 2;
-        const p = this.camera.worldToScreen(
-          cx + Math.cos(theta) * radius,
-          cy + Math.sin(theta) * radius,
-          this._p1
-        );
-        if (i === 0) ctx.moveTo(p.sx, p.sy);
-        else ctx.lineTo(p.sx, p.sy);
-      }
-      ctx.stroke();
-    }
-
-    _strokeWorldArc(ctx, cx, cy, radius, startAngle, endAngle) {
-      const steps = 12;
-      ctx.beginPath();
-      for (let i = 0; i <= steps; i++) {
-        const theta = startAngle + ((endAngle - startAngle) * i) / steps;
-        const p = this.camera.worldToScreen(
-          cx + Math.cos(theta) * radius,
-          cy + Math.sin(theta) * radius,
-          this._p1
-        );
-        if (i === 0) ctx.moveTo(p.sx, p.sy);
-        else ctx.lineTo(p.sx, p.sy);
-      }
-      ctx.stroke();
-    }
-
-    _strokePenaltyArc(ctx, spotX, spotY, radius, boxEdgeX, isLeft) {
-      const steps = 20;
-      let started = false;
-      ctx.beginPath();
-      for (let i = 0; i <= steps; i++) {
-        const theta = -Math.PI * 0.45 + (Math.PI * 0.9 * i) / steps;
-        const wx = spotX + (isLeft ? 1 : -1) * Math.cos(theta) * radius;
-        const wy = spotY + Math.sin(theta) * radius;
-        const outsideBox = isLeft ? wx >= boxEdgeX : wx <= boxEdgeX;
-        if (outsideBox) {
-          const p = this.camera.worldToScreen(wx, wy, this._p1);
-          if (!started) {
-            ctx.moveTo(p.sx, p.sy);
-            started = true;
-          } else {
-            ctx.lineTo(p.sx, p.sy);
+        if (showNames) {
+          const txt = p.label || p.position || '';
+          if (txt) {
+            ctx.font = '600 10px system-ui, sans-serif';
+            const tw = ctx.measureText(txt).width + 8;
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.74)';
+            ctx.fillRect(sx - tw * 0.5, sy + pr + 3, tw, 13);
+            ctx.fillStyle = '#f8fafc';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(txt, sx, sy + pr + 9.5);
           }
         }
       }
-      ctx.stroke();
-    }
 
-    _fillWorldSpot(ctx, wx, wy, radiusPx) {
-      const p = this.camera.worldToScreen(wx, wy, this._p1);
-      ctx.beginPath();
-      ctx.arc(p.sx, p.sy, radiusPx, 0, Math.PI * 2);
-      ctx.fillStyle = '#ffffff';
-      ctx.fill();
-    }
+      // 공 렌더링
+      if (snap.ball) {
+        const bz = Math.max(0, Number(snap.ball.z) || 0);
+        const bx = toSX(bxW);
+        const by = toSY(byW);
+        const br = Math.max(4.5, 0.34 * sc) + Math.min(4.8, bz * 0.85);
 
-    _drawGoal(ctx, goalLineX, goalWidth, goalDepth, isLeft) {
-      const halfG = goalWidth * 0.5;
-      const backX = isLeft ? goalLineX - goalDepth : goalLineX + goalDepth;
-
-      const frontTop = this.camera.worldToScreen(goalLineX, -halfG, this._p1);
-      const frontBot = this.camera.worldToScreen(goalLineX, halfG, this._p2);
-      const backTop = this.camera.worldToScreen(backX, -halfG, this._p3);
-      const backBot = this.camera.worldToScreen(backX, halfG, this._p4);
-
-      ctx.beginPath();
-      ctx.moveTo(frontTop.sx, frontTop.sy);
-      ctx.lineTo(backTop.sx, backTop.sy);
-      ctx.lineTo(backBot.sx, backBot.sy);
-      ctx.lineTo(frontBot.sx, frontBot.sy);
-      ctx.closePath();
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
-      ctx.fill();
-
-      ctx.strokeStyle = '#e2e8f0';
-      ctx.lineWidth = 2.5;
-      ctx.stroke();
-
-      ctx.fillStyle = '#ffffff';
-      ctx.beginPath();
-      ctx.arc(frontTop.sx, frontTop.sy, 3.2, 0, Math.PI * 2);
-      ctx.arc(frontBot.sx, frontBot.sy, 3.2, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    _drawPlayer(ctx, player, teamInfo, isMyControlled, isOppControlled, hasBall) {
-      const pos = this.camera.worldToScreen(player.x, player.y, this._p1);
-      const s = pos.scale;
-      const sx = pos.sx;
-      const sy = pos.sy;
-
-      const kit = teamInfo.kit;
-      const isGK = player.position === 'GK';
-      const jerseyColor = isGK ? kit.gkJersey : kit.jersey;
-      const shortsColor = isGK ? kit.gkShorts : kit.shorts;
-      const socksColor = isGK ? kit.gkSocks : kit.socks;
-      const numColor = isGK ? kit.gkNumberColor : kit.numberColor;
-
-      // 1) 발밑 접지 그림자
-      ctx.beginPath();
-      ctx.ellipse(sx, sy + 2 * s, 9 * s, 4.2 * s, 0, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
-      ctx.fill();
-
-      // 2) 선택된 선수 및 공 소유 선수 강조 링
-      if (isMyControlled) {
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
         ctx.beginPath();
-        ctx.ellipse(sx, sy + 2 * s, 14 * s, 6.8 * s, 0, 0, Math.PI * 2);
-        ctx.strokeStyle = '#fde047';
-        ctx.lineWidth = 2.4;
+        ctx.ellipse(bx, by + 2.5, Math.max(3.5, br * 0.85), Math.max(2, br * 0.48), 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        const ly = by - bz * sc * 0.65;
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(bx, ly, br, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 1.4;
         ctx.stroke();
-      } else if (isOppControlled) {
+
+        ctx.fillStyle = '#1e293b';
         ctx.beginPath();
-        ctx.ellipse(sx, sy + 2 * s, 13 * s, 6.2 * s, 0, 0, Math.PI * 2);
-        ctx.strokeStyle = 'rgba(248, 113, 113, 0.85)';
-        ctx.lineWidth = 1.8;
-        ctx.stroke();
-      }
-
-      if (hasBall) {
-        ctx.beginPath();
-        ctx.ellipse(sx, sy + 2 * s, 17 * s, 8.2 * s, 0, 0, Math.PI * 2);
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-      }
-
-      // 3) 전방 시선 방향 점
-      const dir = this.camera.flipSides ? -1 : 1;
-      const lookX = Math.cos(player.facing) * dir;
-      const lookY = Math.sin(player.facing) * dir;
-      const tipX = sx + lookX * 15 * s;
-      const tipY = sy + 2 * s + lookY * 7.5 * s;
-      ctx.beginPath();
-      ctx.arc(tipX, tipY, 2.2 * s, 0, Math.PI * 2);
-      ctx.fillStyle = isMyControlled ? '#fde047' : 'rgba(255,255,255,0.65)';
-      ctx.fill();
-
-      // 4) 양말 및 축구화
-      ctx.fillStyle = socksColor;
-      ctx.fillRect(sx - 4.5 * s, sy - 5 * s, 3.2 * s, 6.5 * s);
-      ctx.fillRect(sx + 1.3 * s, sy - 5 * s, 3.2 * s, 6.5 * s);
-
-      // 5) 하의 (반바지)
-      ctx.fillStyle = shortsColor;
-      ctx.fillRect(sx - 6.2 * s, sy - 12 * s, 12.4 * s, 7.5 * s);
-      ctx.strokeStyle = 'rgba(15, 23, 42, 0.45)';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(sx - 6.2 * s, sy - 12 * s, 12.4 * s, 7.5 * s);
-
-      // 6) 상의 (유니폼 저지 + 양쪽 소매)
-      ctx.fillStyle = jerseyColor;
-      ctx.fillRect(sx - 9.5 * s, sy - 23.5 * s, 3.5 * s, 8.5 * s);
-      ctx.fillRect(sx + 6.0 * s, sy - 23.5 * s, 3.5 * s, 8.5 * s);
-      ctx.fillRect(sx - 6.8 * s, sy - 24 * s, 13.6 * s, 12.5 * s);
-      ctx.strokeStyle = kit.trim;
-      ctx.lineWidth = 1;
-      ctx.strokeRect(sx - 6.8 * s, sy - 24 * s, 13.6 * s, 12.5 * s);
-
-      // 7) 등번호
-      ctx.fillStyle = numColor;
-      ctx.font = `bold ${Math.max(9, Math.round(9.5 * s))}px sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(String(player.number), sx, sy - 17.5 * s);
-
-      // 8) 머리
-      ctx.beginPath();
-      ctx.arc(sx, sy - 28.5 * s, 4.4 * s, 0, Math.PI * 2);
-      ctx.fillStyle = '#f1c27d';
-      ctx.fill();
-      ctx.strokeStyle = '#1e293b';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-
-      // 9) 내 조작 선수 머리 위 커서
-      if (isMyControlled) {
-        const curY = sy - 37 * s;
-        ctx.beginPath();
-        ctx.moveTo(sx, curY + 5 * s);
-        ctx.lineTo(sx - 4.5 * s, curY - 2 * s);
-        ctx.lineTo(sx + 4.5 * s, curY - 2 * s);
-        ctx.closePath();
-        ctx.fillStyle = '#fde047';
+        ctx.arc(bx + br * 0.25, ly - br * 0.2, Math.max(1.2, br * 0.28), 0, Math.PI * 2);
         ctx.fill();
       }
-
-      // 10) 선수 이름 표시
-      if (this.showPlayerNames && player.label) {
-        const labelY = sy + 13 * s;
-        ctx.font = `600 ${Math.max(10, Math.round(10.5 * s))}px sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        const textWidth = ctx.measureText(player.label).width;
-        ctx.fillStyle = isMyControlled ? 'rgba(15, 23, 42, 0.85)' : 'rgba(15, 23, 42, 0.6)';
-        ctx.fillRect(sx - textWidth * 0.5 - 4, labelY - 7, textWidth + 8, 14);
-
-        ctx.fillStyle = isMyControlled ? '#fde047' : '#f8fafc';
-        ctx.fillText(player.label, sx, labelY);
-      }
-    }
-
-    _drawBall(ctx, ball) {
-      const pos = this.camera.worldToScreen(ball.x, ball.y, this._p1);
-      const s = pos.scale;
-      const sx = pos.sx;
-      const sy = pos.sy - (ball.z || 0) * 14 * s;
-
-      // 지면 그림자
-      ctx.beginPath();
-      ctx.ellipse(pos.sx, pos.sy + 1.5 * s, 5 * s, 2.5 * s, 0, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
-      ctx.fill();
-
-      // 축구공
-      const r = Math.max(4, 4.6 * s);
-      ctx.beginPath();
-      ctx.arc(sx, sy - r * 0.6, r, 0, Math.PI * 2);
-      ctx.fillStyle = '#ffffff';
-      ctx.fill();
-      ctx.strokeStyle = '#0f172a';
-      ctx.lineWidth = 1.4;
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.arc(sx, sy - r * 0.6, r * 0.38, 0, Math.PI * 2);
-      ctx.fillStyle = '#1e293b';
-      ctx.fill();
     }
   }
 
-  global.OF7Renderer = MatchRenderer;
-})(window);
+  window.OF7Renderer = OF7Renderer;
+})();
