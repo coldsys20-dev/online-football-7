@@ -55,6 +55,10 @@ function createDefaultInputs() {
   };
 }
 
+function createDefaultRematchVotes() {
+  return { 1: false, 2: false };
+}
+
 // 중복되지 않는 고유 방 ID 생성
 function generateUniqueRoomId() {
   let roomId = '';
@@ -78,7 +82,18 @@ function normalizeRoomId(rawInput) {
   return extracted.toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
-// 클라이언트 전송용 안전 데이터 직렬화 (room.status는 WAITING | STARTED 유지)
+// 새 경기 시작 공통 로직 (첫 시작 / 바로 재경기 겸용)
+function beginFreshMatch(room) {
+  room.status = 'STARTED';
+  room.matchPhase = 'FIRST_HALF';
+  room.inputs = createDefaultInputs();
+  room.rematchVotes = createDefaultRematchVotes();
+  room.match = matchManager.createInitialMatch(room.roomId);
+  simulation.resetPositionsForKickoff(room.match, 1);
+  room.lastActivityAt = Date.now();
+}
+
+// 클라이언트 전송용 안전 데이터 직렬화
 function serializeRoom(room) {
   const serializePlayer = (player) => {
     if (!player) return null;
@@ -94,6 +109,7 @@ function serializeRoom(room) {
     roomId: room.roomId,
     status: room.status,
     matchPhase: room.matchPhase,
+    rematchVotes: room.rematchVotes || createDefaultRematchVotes(),
     players: {
       1: serializePlayer(room.players[1]),
       2: serializePlayer(room.players[2])
@@ -102,9 +118,12 @@ function serializeRoom(room) {
   };
 }
 
-// 실시간 30Hz 동기화용 경량 스냅샷 생성 (크롬북 네트워크 부하 최소화)
+// 실시간 30Hz 동기화용 경량 스냅샷 생성 (통계·세트피스·효과음 이벤트 포함)
 function serializeMatchSnapshot(room) {
   const m = room.match;
+  const s1 = m.stats?.[1] || { shots: 0, onTarget: 0, passes: 0, tackles: 0, possessionSec: 0 };
+  const s2 = m.stats?.[2] || { shots: 0, onTarget: 0, passes: 0, tackles: 0, possessionSec: 0 };
+
   return {
     matchPhase: room.matchPhase,
     half: m.half,
@@ -112,6 +131,31 @@ function serializeMatchSnapshot(room) {
     score: m.score,
     controlledPlayerIds: m.controlledPlayerIds,
     bannerText: m.bannerText || null,
+    rematchVotes: room.rematchVotes || createDefaultRematchVotes(),
+    setPiece: m.setPiece
+      ? {
+          type: m.setPiece.type,
+          slot: m.setPiece.slot,
+          timer: Number(Math.max(0, m.setPiece.timer).toFixed(1))
+        }
+      : null,
+    stats: {
+      1: {
+        shots: s1.shots,
+        onTarget: s1.onTarget,
+        passes: s1.passes,
+        tackles: s1.tackles,
+        possessionSec: Number(s1.possessionSec.toFixed(1))
+      },
+      2: {
+        shots: s2.shots,
+        onTarget: s2.onTarget,
+        passes: s2.passes,
+        tackles: s2.tackles,
+        possessionSec: Number(s2.possessionSec.toFixed(1))
+      }
+    },
+    recentEvents: Array.isArray(m.recentEvents) ? m.recentEvents.slice(-6) : [],
     ball: {
       x: Number(m.ball.x.toFixed(2)),
       y: Number(m.ball.y.toFixed(2)),
@@ -143,6 +187,7 @@ function removeSocketFromPreviousRooms(socket, currentRoomId) {
       if (p && p.socketId === socket.id) {
         if (p.reconnectTimer) clearTimeout(p.reconnectTimer);
         room.players[slot] = null;
+        if (room.rematchVotes) room.rematchVotes[slot] = false;
         socket.leave(roomId);
         const otherSlot = slot === 1 ? 2 : 1;
         if (room.players[otherSlot]) {
@@ -182,6 +227,7 @@ io.on('connection', (socket) => {
       matchPhase: null,
       match: null,
       inputs: createDefaultInputs(),
+      rematchVotes: createDefaultRematchVotes(),
       players: {
         1: {
           slot: 1,
@@ -364,12 +410,7 @@ io.on('connection', (socket) => {
       return;
     }
 
-    room.status = 'STARTED';
-    room.matchPhase = 'FIRST_HALF';
-    room.inputs = createDefaultInputs();
-    room.match = matchManager.createInitialMatch(roomId);
-    simulation.resetPositionsForKickoff(room.match, 1);
-    room.lastActivityAt = Date.now();
+    beginFreshMatch(room);
 
     const serialized = serializeRoom(room);
     io.to(roomId).emit('room_updated', serialized);
@@ -415,6 +456,48 @@ io.on('connection', (socket) => {
     simulation.handlePlayerAction(room.match, slot, action);
   });
 
+  // 4-3. 경기 종료 후 바로 재경기 요청 (양쪽 동의 시 즉시 시작)
+  socket.on('request_rematch', ({ roomId: rawRoomId, playerToken }) => {
+    const roomId = normalizeRoomId(rawRoomId);
+    const room = rooms.get(roomId);
+    if (!room || room.status !== 'STARTED' || room.matchPhase !== 'FINISHED') return;
+
+    const slot = socket.data.slot;
+    const requester = room.players[slot];
+    if (!requester || requester.token !== playerToken || !requester.connected) return;
+
+    const p1 = room.players[1];
+    const p2 = room.players[2];
+    if (!p1 || !p2 || !p1.connected || !p2.connected) {
+      socket.emit('room_error', {
+        code: 'OPPONENT_OFFLINE',
+        message: '상대방이 접속 중일 때만 바로 재경기를 시작할 수 있습니다.'
+      });
+      return;
+    }
+
+    if (!room.rematchVotes) room.rematchVotes = createDefaultRematchVotes();
+    room.rematchVotes[slot] = true;
+    room.lastActivityAt = Date.now();
+
+    if (room.rematchVotes[1] && room.rematchVotes[2]) {
+      beginFreshMatch(room);
+      const serialized = serializeRoom(room);
+      io.to(roomId).emit('room_updated', serialized);
+      io.to(roomId).emit('match_started', {
+        roomId,
+        startedAt: Date.now(),
+        rematch: true,
+        room: serialized
+      });
+    } else {
+      io.to(roomId).emit('rematch_updated', {
+        rematchVotes: room.rematchVotes,
+        requestedBy: slot
+      });
+    }
+  });
+
   // 5. 대기실 복귀 (사용자가 명시적으로 요청할 때만 초기화)
   socket.on('return_to_lobby', ({ roomId: rawRoomId, playerToken }) => {
     const roomId = normalizeRoomId(rawRoomId);
@@ -429,6 +512,7 @@ io.on('connection', (socket) => {
     room.matchPhase = null;
     room.match = null;
     room.inputs = createDefaultInputs();
+    room.rematchVotes = createDefaultRematchVotes();
     if (room.players[1]) room.players[1].ready = false;
     if (room.players[2]) room.players[2].ready = false;
     room.lastActivityAt = Date.now();
@@ -452,6 +536,7 @@ io.on('connection', (socket) => {
     if (room.inputs && room.inputs[slot]) {
       room.inputs[slot] = { moveX: 0, moveY: 0, sprint: false, qMod: false, zMod: false, jockey: false };
     }
+    if (room.rematchVotes) room.rematchVotes[slot] = false;
     socket.leave(roomId);
     socket.data.roomId = null;
     socket.data.slot = null;
@@ -462,6 +547,7 @@ io.on('connection', (socket) => {
       room.status = 'WAITING';
       room.matchPhase = null;
       room.match = null;
+      room.rematchVotes = createDefaultRematchVotes();
       room.lastActivityAt = Date.now();
       io.to(roomId).emit('room_updated', serializeRoom(room));
       io.to(roomId).emit('opponent_left', { slot });
@@ -490,6 +576,9 @@ io.on('connection', (socket) => {
 
     if (room.inputs && room.inputs[slot]) {
       room.inputs[slot] = { moveX: 0, moveY: 0, sprint: false, qMod: false, zMod: false, jockey: false };
+    }
+    if (room.rematchVotes) {
+      room.rematchVotes[slot] = false;
     }
 
     if (room.status === 'WAITING') {
