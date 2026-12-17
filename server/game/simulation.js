@@ -11,6 +11,7 @@ const CONTROL_DIST = 1.08;       // 일반 공 트래핑 거리 (m)
 const GK_REACH_NORMAL = 1.4;     // 골키퍼 기본 손 닿는 거리
 const GK_REACH_DIVE = 1.8;       // 골키퍼 다이빙 선방 거리
 const SET_PIECE_TIMEOUT = 4.2;   // 세트피스 자동 실행 대기 시간 (초)
+const GK_HOLD_SECONDS = 4.0;     // 골키퍼 공 보유 최대 대기 시간 (초)
 
 function clamp(val, min, max) {
   return val < min ? min : val > max ? max : val;
@@ -274,7 +275,6 @@ function setupSetPiece(match, type, awardedSlot, x, y) {
     banner = `코너킥!! · ${match.teams[awardedSlot].name}`;
     minOppDist = 6.2;
 
-    // 코너킥: 공격수·미드필더는 상대 박스 근처로, 수비팀은 골대 앞 마크
     let attIdx = 0;
     let defIdx = 0;
     for (let i = 0; i < match.players.length; i++) {
@@ -338,7 +338,6 @@ function setupSetPiece(match, type, awardedSlot, x, y) {
     }
   }
 
-  // 스로인/공통: 상대 선수 최소 안전 거리 확보
   if (type !== 'CORNER') {
     for (let i = 0; i < match.players.length; i++) {
       const p = match.players[i];
@@ -362,12 +361,7 @@ function setupSetPiece(match, type, awardedSlot, x, y) {
     taker.vx = 0;
     taker.vy = 0;
     taker.facing = Math.atan2(ballY - takerY, ballX - takerX) || (attackDir > 0 ? 0 : Math.PI);
-    if (type !== 'GOAL_KICK') {
-      // 스로인·코너킥은 키커가 직접 방향키로 조준해 찰 수 있게 커서 배정
-      match.controlledPlayerIds[awardedSlot] = taker.id;
-    } else if (getPlayerRole(taker) === 'GK') {
-      match.controlledPlayerIds[awardedSlot] = taker.id;
-    }
+    match.controlledPlayerIds[awardedSlot] = taker.id;
   }
 
   const ball = match.ball;
@@ -437,7 +431,6 @@ function executeSetPiece(match, sp, actionType, dirX, dirY, power) {
     }
     pushEvent(match, 'PASS', slot);
   } else if (sp.type === 'CORNER') {
-    // 코너킥: 페널티 박스 중앙~먼 포스트로 크로스
     const boxX = oppGoalX - attackDir * (6.2 + pwr * 2.5);
     const boxY = clamp((dirY || 0) * 5.0, -5.5, 5.5);
     const dx = boxX - ball.x;
@@ -507,13 +500,19 @@ function handlePlayerAction(match, slot, action) {
   if (!match || !action || match.pauseTimer > 0) return;
   ensureMatchMeta(match);
 
-  // 세트피스 진행 중일 때 키커 팀 액션 처리
   if (match.setPiece) {
     const sp = match.setPiece;
     if (slot === sp.slot && action.type !== 'SKILL') {
       executeSetPiece(match, sp, action.type, action.dirX || 0, action.dirY || 0, action.power || 0.55);
     }
     return;
+  }
+
+  // 우리 팀 골키퍼가 공을 잡고 있으면 커서와 액션 주체를 골키퍼로 고정
+  const ballOwner = getPlayerById(match, match.ball.ownerId);
+  if (ballOwner && ballOwner.slot === slot && getPlayerRole(ballOwner) === 'GK') {
+    match.controlledPlayerIds[slot] = ballOwner.id;
+    ballOwner.stunTimer = 0;
   }
 
   const actor = getPlayerById(match, match.controlledPlayerIds[slot]);
@@ -534,11 +533,10 @@ function handlePlayerAction(match, slot, action) {
 
   if (hasBall) {
     if (action.type === 'SKILL') {
-      if ((actor.skillCooldown || 0) > 0) return;
+      if (getPlayerRole(actor) === 'GK' || (actor.skillCooldown || 0) > 0) return;
       actor.boostTimer = 0.5;
       actor.skillCooldown = 1.6;
       actor.facing = Math.atan2(dirY, dirX);
-      // 공을 살짝 전방으로 치고 나가는 돌파 터치 연출
       actor.vx = dirX * 9.8;
       actor.vy = dirY * 9.8;
       pushEvent(match, 'KICK', slot);
@@ -550,7 +548,9 @@ function handlePlayerAction(match, slot, action) {
 
     if (action.type === 'PASS_SHORT' || isThrough || action.type === 'PASS_LOB') {
       const oppGoalX = attackDir * halfL;
-      const isCrossZone = action.type === 'PASS_LOB'
+      const isGkDist = getPlayerRole(actor) === 'GK';
+      const isCrossZone = !isGkDist
+        && action.type === 'PASS_LOB'
         && Math.abs(actor.x - oppGoalX) < 17
         && Math.abs(actor.y) > 7;
 
@@ -561,7 +561,6 @@ function handlePlayerAction(match, slot, action) {
       let spin = 0;
 
       if (isCrossZone) {
-        // 측면에서 A 키 크로스: 페널티 박스 중앙~먼 포스트 쇄도 지역 투입
         const crossX = oppGoalX - attackDir * (6.2 + power * 2.5);
         const crossY = clamp(-Math.sign(actor.y) * (1.2 + (1 - power) * 2.0), -4.5, 4.5);
         const dx = crossX - ball.x;
@@ -574,11 +573,8 @@ function handlePlayerAction(match, slot, action) {
         spin = Math.sign(actor.y) * -2.6;
 
         const boxRunner = findClosestFieldPlayer(match, slot, crossX, crossY, actor.id);
-        if (boxRunner) {
-          match.controlledPlayerIds[slot] = boxRunner.id;
-        }
+        if (boxRunner) match.controlledPlayerIds[slot] = boxRunner.id;
       } else {
-        const isGkDist = getPlayerRole(actor) === 'GK';
         const target = findBestPassTarget(match, actor, dirX, dirY, isThrough, isGkDist);
         if (target) {
           const leadDist = isThrough ? 5.8 + power * 4.2 : 1.3;
@@ -592,19 +588,22 @@ function handlePlayerAction(match, slot, action) {
           kickSpeed = clamp(dist * 1.18 + (action.z ? 5.5 : 2.5), 11.5, 28);
           match.controlledPlayerIds[slot] = target.id;
         } else if (isGkDist) {
+          const safeX = dirX * attackDir > 0.1 ? dirX : attackDir * 0.85;
+          const safeLen = Math.hypot(safeX, dirY) || 1;
+          kickDirX = safeX / safeLen;
+          kickDirY = dirY / safeLen;
           kickSpeed = 19 + power * 8;
-          vz = 4.6;
+          vz = 4.6 + power * 2.0;
           const nearestOutfield = findClosestFieldPlayer(match, slot, ball.x + kickDirX * 18, ball.y + kickDirY * 18, actor.id);
           if (nearestOutfield) match.controlledPlayerIds[slot] = nearestOutfield.id;
         }
       }
 
-      if (action.type === 'PASS_SHORT' && action.q) {
-        // Q+S (2대1 패스): 패스한 선수가 전방 빈 공간으로 강하게 침투
+      if (action.type === 'PASS_SHORT' && action.q && !isGkDist) {
         actor.boostTimer = 1.6;
       }
 
-      if (getPlayerRole(actor) === 'GK') {
+      if (isGkDist) {
         actor.gkCooldown = 0.55;
         actor.gkHoldTimer = 0;
       }
@@ -625,9 +624,36 @@ function handlePlayerAction(match, slot, action) {
     }
 
     if (action.type === 'SHOOT') {
+      // 골키퍼 D 키: 전방으로 공중 걷어내기(펀트) 후 가장 가까운 필드 선수로 커서 이동
+      if (getPlayerRole(actor) === 'GK') {
+        const puntX = dirX * attackDir > 0.15 ? dirX : attackDir * 0.85;
+        const puntLen = Math.hypot(puntX, dirY) || 1;
+        const pnx = puntX / puntLen;
+        const pny = dirY / puntLen;
+        const puntSpeed = 19.5 + power * 10.5;
+
+        actor.gkCooldown = 0.55;
+        actor.gkHoldTimer = 0;
+        ball.ownerId = null;
+        ball.pickupCooldown = 0.22;
+        ball.vx = pnx * puntSpeed;
+        ball.vy = pny * puntSpeed;
+        ball.vz = 4.8 + power * 2.8;
+        ball.spin = 0;
+        ball.isShot = false;
+        ball.shotFromSlot = null;
+        match.lastTouchSlot = slot;
+        match.stats[slot].passes += 1;
+        actor.facing = Math.atan2(pny, pnx);
+
+        const fieldMate = findClosestFieldPlayer(match, slot, ball.x + pnx * 19, ball.y + pny * 19, actor.id);
+        if (fieldMate) match.controlledPlayerIds[slot] = fieldMate.id;
+        pushEvent(match, 'KICK', slot);
+        return;
+      }
+
       const targetGoalX = attackDir * halfL;
       const goalHalfW = match.pitch.goalWidth * 0.5;
-      // 과도하게 풀게이지(>0.9)면 약간 더 넓게 퍼져 실제 손맛 구현
       const aimSpread = power > 0.9 ? 1.15 : 0.92;
       const targetGoalY = clamp(dirY * goalHalfW * 1.15 * aimSpread, -goalHalfW * 1.05, goalHalfW * 1.05);
 
@@ -635,30 +661,19 @@ function handlePlayerAction(match, slot, action) {
       const dy = targetGoalY - ball.y;
       const dist = Math.hypot(dx, dy) || 1;
 
-      const shotSpeed = 20.5 + power * 16.5; // 20.5 ~ 37 m/s
-      if (getPlayerRole(actor) === 'GK') {
-        actor.gkCooldown = 0.55;
-        actor.gkHoldTimer = 0;
-        const fieldMate = findClosestFieldPlayer(match, slot, ball.x + attackDir * 18, ball.y, actor.id);
-        if (fieldMate) match.controlledPlayerIds[slot] = fieldMate.id;
-      }
-
+      const shotSpeed = 20.5 + power * 16.5;
       ball.ownerId = null;
       ball.pickupCooldown = 0.2;
       ball.vx = (dx / dist) * shotSpeed;
       ball.vy = (dy / dist) * shotSpeed;
       ball.vz = power > 0.34 ? (power - 0.24) * 5.6 : 0.35;
-      // Z+D 감아차기: 뚜렷한 커브 회전
       ball.spin = action.z ? (targetGoalY >= 0 ? -5.8 : 5.8) : 0;
-      ball.isShot = getPlayerRole(actor) !== 'GK';
+      ball.isShot = true;
       ball.shotFromSlot = slot;
       match.lastTouchSlot = slot;
-
-      if (ball.isShot) {
-        match.stats[slot].shots += 1;
-        if (Math.abs(targetGoalY) <= goalHalfW * 0.98) {
-          match.stats[slot].onTarget += 1;
-        }
+      match.stats[slot].shots += 1;
+      if (Math.abs(targetGoalY) <= goalHalfW * 0.98) {
+        match.stats[slot].onTarget += 1;
       }
 
       actor.facing = Math.atan2(dy, dx);
@@ -688,6 +703,10 @@ function handlePlayerAction(match, slot, action) {
       const distToBall = Math.hypot(ball.x - actor.x, ball.y - actor.y);
       if (distToBall <= reach && ball.z < 1.25) {
         const prevOwner = getPlayerById(match, ball.ownerId);
+        // 골키퍼가 손으로 잡은 공은 태클로 빼앗기지 않도록 보호
+        if (prevOwner && prevOwner.slot !== slot && getPlayerRole(prevOwner) === 'GK') {
+          return;
+        }
         if (prevOwner && prevOwner.slot !== slot) {
           prevOwner.stunTimer = isSlide ? 0.72 : 0.42;
           match.stats[slot].tackles += 1;
@@ -725,11 +744,10 @@ function resolvePlayerCollisions(match) {
       const ny = d > 0.001 ? dy / d : 0;
       const overlap = MIN_PLAYER_DIST - d;
 
-      // 세트피스 키커는 고정, 공 소유자는 몸싸움 저항력 소폭 우위
       let wa = 0.5;
       let wb = 0.5;
-      if (a.id === spTakerId) { wa = 0; wb = 1; }
-      else if (b.id === spTakerId) { wa = 1; wb = 0; }
+      if (a.id === spTakerId || (a.id === ownerId && getPlayerRole(a) === 'GK')) { wa = 0; wb = 1; }
+      else if (b.id === spTakerId || (b.id === ownerId && getPlayerRole(b) === 'GK')) { wa = 1; wb = 0; }
       else if (a.id === ownerId) { wa = 0.35; wb = 0.65; }
       else if (b.id === ownerId) { wa = 0.65; wb = 0.35; }
 
@@ -748,7 +766,6 @@ function resolveGoalpostCollisions(match) {
   const halfL = pitch.length * 0.5;
   const goalHalfW = pitch.goalWidth * 0.5;
 
-  // 4개의 골대 기둥 좌표
   const posts = [
     { x: -halfL, y: -goalHalfW },
     { x: -halfL, y: goalHalfW },
@@ -783,7 +800,6 @@ function resolveGoalpostCollisions(match) {
     }
   }
 
-  // 크로스바 충돌 판정
   if (Math.abs(ball.y) <= goalHalfW && Math.abs(ball.z - GOAL_HEIGHT) < BALL_RADIUS + 0.12) {
     if (Math.abs(Math.abs(ball.x) - halfL) < BALL_RADIUS + 0.15) {
       ball.vx = -ball.vx * 0.65;
@@ -803,7 +819,6 @@ function computeGoalkeeperTarget(match, p, attackDir, ball) {
   const ownGoalX = -attackDir * halfL;
   const standX = ownGoalX + attackDir * 2.1;
 
-  // 빠른 슛이 우리 골대로 날아오는 중이면 골라인 교차 Y 좌표 예측 후 다이빙
   const ballHeadingToGoal = ball.ownerId === null && (ball.vx * attackDir < -12.0);
   if (ballHeadingToGoal) {
     const distX = ownGoalX - ball.x;
@@ -814,13 +829,12 @@ function computeGoalkeeperTarget(match, p, attackDir, ball) {
         return {
           tx: standX - attackDir * 0.5,
           ty: clamp(predY, -goalHalfW * 0.92, goalHalfW * 0.92),
-          speed: 8.6 // 다이빙 반응 가속
+          speed: 8.6
         };
       }
     }
   }
 
-  // 기본 상태: 골대 중앙과 공 사이 각도를 좁히는 포지셔닝
   const ballDist = Math.hypot(ball.x - ownGoalX, ball.y);
   const advance = clamp((28 - ballDist) * 0.14, 0, 3.2);
   const targetX = ownGoalX + attackDir * (1.8 + advance);
@@ -847,10 +861,8 @@ function computeFieldAiTarget(match, p, role, attackDir, owner, closestLooseId) 
   const oppTeamHasBall = owner && owner.slot !== p.slot;
   const sp = match.setPiece;
 
-  // 세트피스 대기 중에는 지정 위치 근처 유지
   if (sp) {
     if (sp.slot !== p.slot) {
-      // 수비 팀: 공에서 최소 안전 거리 유지
       const dx = p.x - sp.x;
       const dy = p.y - sp.y;
       const d = Math.hypot(dx, dy);
@@ -867,14 +879,12 @@ function computeFieldAiTarget(match, p, role, attackDir, owner, closestLooseId) 
     return { tx: p.x, ty: p.y, speed: 0 };
   }
 
-  // 자유 공 상태: 가장 가까운 비조작 선수가 공 예상 위치로 적극 쇄도
   if (!owner && p.id === closestLooseId) {
     const predX = clamp(ball.x + ball.vx * 0.22, -halfL + 1.5, halfL - 1.5);
     const predY = clamp(ball.y + ball.vy * 0.22, -halfW + 1.5, halfW - 1.5);
     return { tx: predX, ty: predY, speed: 6.4 };
   }
 
-  // Q+S(2대1 패스) 등 침투 부스트 중
   if ((p.boostTimer || 0) > 0) {
     const runX = clamp(Math.max((p.x + attackDir * 10) * attackDir, (ball.x + attackDir * 12) * attackDir) * attackDir, -halfL + 3.5, halfL - 3.5);
     return {
@@ -884,7 +894,6 @@ function computeFieldAiTarget(match, p, role, attackDir, owner, closestLooseId) 
     };
   }
 
-  // [공격 상황: 우리 팀 볼 소유]
   if (myTeamHasBall) {
     const ballXShift = clamp(ball.x * 0.45, -13, 14);
     const ballInFinalThird = ball.x * attackDir > halfL * 0.35;
@@ -893,19 +902,14 @@ function computeFieldAiTarget(match, p, role, attackDir, owner, closestLooseId) 
     let ty = baseTargetY + ball.y * 0.22;
 
     if (role === 'FW') {
-      // 공이 측면에 있으면 골문 앞/먼 포스트로 쇄도해 크로스 대기
       if (ballInFinalThird && Math.abs(ball.y) > 7.5) {
         tx = attackDir * (halfL - 7.5);
         ty = (p.y >= 0 ? 1 : -1) * 3.0;
       } else {
-        // 패스 길 확보를 위해 공 소유자에서 적당히 벌리기
         const dyBall = p.y - ball.y;
-        if (Math.abs(dyBall) < 4.0) {
-          ty += (p.anchorY >= 0 ? 5.5 : -5.5);
-        }
+        if (Math.abs(dyBall) < 4.0) ty += (p.anchorY >= 0 ? 5.5 : -5.5);
       }
     } else if (role === 'MF') {
-      // 미드필더는 볼 소유자 전방/측면 삼각 지원
       tx = clamp(ball.x + attackDir * (p.anchorX * attackDir > 0 ? 7.5 : -3.5), -halfL + 6, halfL - 6);
       ty = baseTargetY * 0.65 + ball.y * 0.25;
     }
@@ -917,17 +921,14 @@ function computeFieldAiTarget(match, p, role, attackDir, owner, closestLooseId) 
     };
   }
 
-  // [수비 상황: 상대 팀 볼 소유]
   if (oppTeamHasBall) {
     const ownGoalX = -attackDir * halfL;
     const goalSideShift = clamp(ball.x * 0.42, -13, 13);
     let tx = baseTargetX + goalSideShift - attackDir * (role === 'DF' ? 2.5 : 1.5);
     let ty = baseTargetY * 0.6 + ball.y * 0.42;
 
-    // 수비 라인 붕괴 방지: 공 소유자가 자기 진영 깊숙이 들어오면 가장 가까운 수비수가 견제
     const distToBall = Math.hypot(p.x - ball.x, p.y - ball.y);
     if (role === 'DF' && distToBall < 8.5 && ball.x * attackDir < 4) {
-      // 골대와 공 사이 1.6m 앞에서 길목 차단
       const gx = ownGoalX - ball.x;
       const gy = -ball.y;
       const gl = Math.hypot(gx, gy) || 1;
@@ -947,7 +948,6 @@ function computeFieldAiTarget(match, p, role, attackDir, owner, closestLooseId) 
     };
   }
 
-  // 기본 균형 위치
   return {
     tx: clamp(baseTargetX + clamp(ball.x * 0.35, -11, 11), -halfL + 3.0, halfL - 3.0),
     ty: clamp(baseTargetY + clamp(ball.y * 0.25, -6, 6), -halfW + 2.5, halfW - 2.5),
@@ -966,7 +966,6 @@ function stepMatch(match, room, dt) {
   const goalHalfW = pitch.goalWidth * 0.5;
   const ball = match.ball;
 
-  // 임시 배너(선방 / 골대 강타 / 세트피스 안내) 자동 종료
   if (match.pauseTimer <= 0 && match.tempBannerTimer > 0) {
     match.tempBannerTimer -= dt;
     if (match.tempBannerTimer <= 0) {
@@ -979,7 +978,6 @@ function stepMatch(match, room, dt) {
   if (match.pauseTimer > 0) {
     match.pauseTimer -= dt;
 
-    // 득점 직후 공이 그물 안으로 자연스럽게 감속하며 굴러가도록 연출
     if (match.goalNetActive) {
       ball.x += ball.vx * dt;
       ball.y += ball.vy * dt;
@@ -992,7 +990,6 @@ function stepMatch(match, room, dt) {
         ball.vz -= GRAVITY * dt;
         if (ball.z <= 0) { ball.z = 0; ball.vz = 0; }
       }
-      // 선수들도 부드럽게 멈춤
       for (let i = 0; i < match.players.length; i++) {
         match.players[i].vx *= Math.exp(-5.0 * dt);
         match.players[i].vy *= Math.exp(-5.0 * dt);
@@ -1035,7 +1032,6 @@ function stepMatch(match, room, dt) {
     return;
   }
 
-  // 세트피스 타이머 감소 (미입력 시 자동 진행)
   if (match.setPiece) {
     match.setPiece.timer -= dt;
     if (match.setPiece.timer <= 0) {
@@ -1052,9 +1048,13 @@ function stepMatch(match, room, dt) {
   const owner = getPlayerById(match, ball.ownerId);
   if (owner && (owner.slot === 1 || owner.slot === 2)) {
     match.stats[owner.slot].possessionSec += dt;
+    if (getPlayerRole(owner) === 'GK') {
+      // 공을 잡은 골키퍼에게 커서를 항상 고정
+      match.controlledPlayerIds[owner.slot] = owner.id;
+      owner.stunTimer = 0;
+    }
   }
 
-  // 자유 공일 때 각 팀에서 공에 가장 가까운 비조작 선수 찾기
   const closestLoose = { 1: null, 2: null };
   if (!owner && !match.setPiece) {
     for (const s of [1, 2]) {
@@ -1089,17 +1089,15 @@ function stepMatch(match, room, dt) {
 
     const isControlled = match.controlledPlayerIds[p.slot] === p.id;
     const isSetPieceTaker = match.setPiece && match.setPiece.takerId === p.id;
+    const isGkHolding = role === 'GK' && ball.ownerId === p.id;
     const slotInput = inputs[p.slot] || { moveX: 0, moveY: 0, sprint: false, jockey: false };
 
     let desiredVx = 0;
     let desiredVy = 0;
 
     if (isSetPieceTaker) {
-      // 세트피스 키커는 제자리에서 조준 방향만 회전
       const moveLen = Math.hypot(slotInput.moveX, slotInput.moveY);
-      if (moveLen > 0.15) {
-        p.facing = Math.atan2(slotInput.moveY, slotInput.moveX);
-      }
+      if (moveLen > 0.15) p.facing = Math.atan2(slotInput.moveY, slotInput.moveX);
       desiredVx = 0;
       desiredVy = 0;
       p.stamina = Math.min(100, p.stamina + 12 * dt);
@@ -1107,7 +1105,6 @@ function stepMatch(match, room, dt) {
       desiredVx = 0;
       desiredVy = 0;
     } else if ((p.slideTimer || 0) > 0) {
-      // 태클 돌진 중 관성 유지 + 서서히 마찰 감속
       p.vx *= Math.exp(-3.2 * dt);
       p.vy *= Math.exp(-3.2 * dt);
       p.x = clamp(p.x + p.vx * dt, -halfL - 2.0, halfL + 2.0);
@@ -1116,8 +1113,8 @@ function stepMatch(match, room, dt) {
     } else if (isControlled) {
       const moveLen = Math.hypot(slotInput.moveX, slotInput.moveY);
       if (moveLen > 0.05) {
-        const canSprint = slotInput.sprint && p.stamina > 6;
-        let maxSpeed = 6.7;
+        const canSprint = !isGkHolding && slotInput.sprint && p.stamina > 6;
+        let maxSpeed = isGkHolding ? 5.2 : 6.7;
         if (canSprint) {
           maxSpeed = 9.1;
           p.stamina = Math.max(0, p.stamina - 13 * dt);
@@ -1127,7 +1124,7 @@ function stepMatch(match, room, dt) {
 
         if ((p.boostTimer || 0) > 0) maxSpeed *= 1.18;
         if (slotInput.jockey) maxSpeed *= 0.72;
-        if (ball.ownerId === p.id) maxSpeed *= 0.93;
+        if (ball.ownerId === p.id && !isGkHolding) maxSpeed *= 0.93;
 
         desiredVx = (slotInput.moveX / moveLen) * maxSpeed;
         desiredVy = (slotInput.moveY / moveLen) * maxSpeed;
@@ -1168,16 +1165,33 @@ function stepMatch(match, room, dt) {
     p.vx += (desiredVx - p.vx) * blend;
     p.vy += (desiredVy - p.vy) * blend;
 
+    const prevX = p.x;
+    const prevY = p.y;
     p.x = clamp(p.x + p.vx * dt, -halfL - 2.0, halfL + 2.0);
     p.y = clamp(p.y + p.vy * dt, -halfW - 2.0, halfW + 2.0);
+
+    // 공을 잡은 골키퍼는 페널티 박스 안에서만 이동하도록 제한
+    if (isGkHolding) {
+      const ownGoalX = -attackDir * halfL;
+      const boxMinX = attackDir > 0 ? ownGoalX + 0.8 : ownGoalX - 10.5;
+      const boxMaxX = attackDir > 0 ? ownGoalX + 10.5 : ownGoalX - 0.8;
+      if (prevX >= boxMinX && prevX <= boxMaxX) {
+        p.x = clamp(p.x, boxMinX, boxMaxX);
+      } else {
+        p.x = clamp(p.x, -halfL + 0.8, halfL - 0.8);
+      }
+      if (prevY >= -10.5 && prevY <= 10.5) {
+        p.y = clamp(p.y, -10.5, 10.5);
+      } else {
+        p.y = clamp(p.y, -halfW + 0.8, halfW - 0.8);
+      }
+    }
   }
 
-  // 선수 간 충돌 분리 (겹침 방지 & 몸싸움)
   resolvePlayerCollisions(match);
 
   // 4. 공 물리 및 골키퍼 선방·소유권 처리
   if (match.setPiece) {
-    // 세트피스 대기 중에는 공 고정
     ball.x = match.setPiece.x;
     ball.y = match.setPiece.y;
     ball.z = 0;
@@ -1188,7 +1202,6 @@ function stepMatch(match, room, dt) {
   }
 
   if (owner) {
-    // 드리블 중: 달리는 속도에 따라 공을 발앞 약간 앞쪽에 유지
     const speed = Math.hypot(owner.vx, owner.vy);
     const dribbleOffset = speed > 7.5 ? 0.72 : 0.56;
     const targetBx = owner.x + Math.cos(owner.facing) * dribbleOffset;
@@ -1200,23 +1213,27 @@ function stepMatch(match, room, dt) {
     ball.vy = owner.vy;
     ball.vz = 0;
 
-    // 골키퍼가 공을 너무 오래 잡고 있으면 자동으로 동료에게 전개
+    // 골키퍼가 4초 이상 오래 들고 있으면 자동으로 전방 로빙 패스
     if (getPlayerRole(owner) === 'GK') {
-      owner.gkHoldTimer = (owner.gkHoldTimer || 1.6) - dt;
+      match.controlledPlayerIds[owner.slot] = owner.id;
+      if (typeof owner.gkHoldTimer !== 'number' || !Number.isFinite(owner.gkHoldTimer)) {
+        owner.gkHoldTimer = GK_HOLD_SECONDS;
+      }
+      owner.gkHoldTimer -= dt;
       if (owner.gkHoldTimer <= 0) {
+        owner.gkHoldTimer = 0;
         const attackDir = getAttackDir(match, owner.slot);
         handlePlayerAction(match, owner.slot, {
-          type: 'PASS_SHORT',
+          type: 'PASS_LOB',
           dirX: attackDir,
-          dirY: (owner.y > 0 ? -0.3 : 0.3),
-          power: 0.5
+          dirY: owner.y > 0 ? -0.3 : 0.3,
+          power: 0.6
         });
       }
     }
     return;
   }
 
-  // 자유 공 물리: 마그누스(감아차기) + 중력 + 바운드 + 마찰
   if (ball.spin) {
     const speed = Math.hypot(ball.vx, ball.vy);
     if (speed > 2) {
@@ -1253,10 +1270,8 @@ function stepMatch(match, room, dt) {
     ball.vy = 0;
   }
 
-  // 골대 기둥 / 크로스바 충돌 처리
   resolveGoalpostCollisions(match);
 
-  // 자유 공 트래핑 / 골키퍼 선방·튕겨내기 판정
   if ((ball.pickupCooldown || 0) <= 0 && ball.z < 2.25) {
     const ballSpeed = Math.hypot(ball.vx, ball.vy);
     let closestPlayer = null;
@@ -1282,7 +1297,6 @@ function stepMatch(match, room, dt) {
       const isFastIncomingShot = isGk && ball.isShot && ball.shotFromSlot !== closestPlayer.slot && ballSpeed > 19.5;
 
       if (isFastIncomingShot) {
-        // 강한 슈팅 -> 골키퍼가 몸을 날려 바깥쪽·옆으로 튕겨냄 (리바운드/코너킥 연출)
         const attackDir = getAttackDir(match, closestPlayer.slot);
         const wideSign = ball.y >= closestPlayer.y ? 1 : -1;
         ball.vx = attackDir * (6.5 + Math.random() * 5.0);
@@ -1297,7 +1311,6 @@ function stepMatch(match, room, dt) {
         showTempBanner(match, '슈퍼 세이브!!', 1.1);
         pushEvent(match, 'SAVE', closestPlayer.slot);
       } else {
-        // 안정적인 트래핑 또는 골키퍼 캐치
         ball.ownerId = closestPlayer.id;
         ball.vx = 0;
         ball.vy = 0;
@@ -1311,16 +1324,17 @@ function stepMatch(match, room, dt) {
         ball.shotFromSlot = null;
         match.lastTouchSlot = closestPlayer.slot;
 
+        // 필드 선수·골키퍼 모두 공을 잡는 즉시 커서를 소유자에게 이동
+        match.controlledPlayerIds[closestPlayer.slot] = closestPlayer.id;
         if (isGk) {
-          closestPlayer.gkHoldTimer = 1.6;
-        } else {
-          match.controlledPlayerIds[closestPlayer.slot] = closestPlayer.id;
+          closestPlayer.gkHoldTimer = GK_HOLD_SECONDS;
+          closestPlayer.stunTimer = 0;
         }
       }
     }
   }
 
-  // 5. 득점 및 세트피스(스로인 · 코너킥 · 골킥) 판정
+  // 5. 득점 및 세트피스 판정
   const inGoalMouth = Math.abs(ball.y) <= goalHalfW - 0.1 && ball.z <= GOAL_HEIGHT;
 
   if (ball.x < -halfL - BALL_RADIUS && inGoalMouth) {
@@ -1351,7 +1365,6 @@ function stepMatch(match, room, dt) {
     return;
   }
 
-  // 골라인 이탈 -> 수비 팀 마지막 터치면 코너킥, 공격 팀 실축이면 골킥
   if (Math.abs(ball.x) > halfL + BALL_RADIUS) {
     const isLeftGoal = ball.x < 0;
     const defendingSlot = isLeftGoal
@@ -1367,7 +1380,6 @@ function stepMatch(match, room, dt) {
     return;
   }
 
-  // 터치라인(상하) 이탈 -> 스로인
   if (Math.abs(ball.y) > halfW + BALL_RADIUS) {
     const awardedSlot = match.lastTouchSlot === 1 ? 2 : 1;
     setupSetPiece(match, 'THROW_IN', awardedSlot, ball.x, ball.y);
