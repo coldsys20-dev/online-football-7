@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ONLINE FOOTBALL 7</title>
-  <link rel="stylesheet" href="/style.css" />
+  <link rel="stylesheet" href="/style.css?v=8" />
 </head>
 <body>
   <header class="top-bar">
@@ -22,15 +22,14 @@
   </header>
 
   <main class="container" id="mainContainer">
-    <!-- 알림 메시지 배너 -->
     <div id="alertBanner" class="alert-banner hidden" role="alert"></div>
 
-    <!-- 화면 1: 메인 로비 (온라인 경기 / 방 만들기 / 방 참가) -->
+    <!-- 화면 1: 메인 로비 -->
     <section id="lobbyView" class="card view-section">
       <div class="section-header">
-        <span class="step-pill">온라인 경기</span>
-        <h2>친구와 실시간 1:1 온라인 대전</h2>
-        <p class="subtitle">별도 프로그램 설치 없이 초대 링크만으로 서로 다른 크롬북에서 바로 접속할 수 있습니다.</p>
+        <span class="step-pill">ONLINE MATCH</span>
+        <h2>친구와 실시간 1:1 온라인 축구</h2>
+        <p class="subtitle">설치 없이 초대 링크만으로 서로 다른 크롬북에서 6개국 국가대표 대전을 바로 시작할 수 있습니다.</p>
       </div>
 
       <div class="lobby-grid">
@@ -62,85 +61,122 @@
       </div>
 
       <div class="spec-footer">
-        <span>7대7 실시간 온라인 축구 · 본 게임은 EA SPORTS FC ONLINE 또는 넥슨과 제휴·연관되지 않은 독립 프로젝트입니다.</span>
+        <span>7대7 실시간 온라인 축구 · 독립 프로젝트</span>
       </div>
     </section>
 
-    <!-- 화면 2: 온라인 대기실 -->
-    <section id="roomView" class="card view-section hidden">
+    <!-- 화면 2: 매치데이 대기실 & 국가대표 6개국 선택 -->
+    <section id="roomView" class="card view-section matchday-room hidden">
       <div class="room-top">
-        <div>
-          <span class="step-pill">온라인 대기실</span>
+        <div class="room-meta">
+          <span class="step-pill">MATCHDAY LOBBY</span>
           <div class="room-code-row">
-            <span class="label">경기방 번호</span>
+            <span class="label">방 번호</span>
             <strong id="displayRoomId" class="room-code">-----</strong>
             <span id="mySlotBadge" class="my-slot-tag">내 위치 확인 중</span>
           </div>
         </div>
-        <button id="leaveRoomBtn" class="btn btn-ghost">방 나가기</button>
+        <button id="leaveRoomBtn" class="btn btn-ghost btn-small">방 나가기</button>
       </div>
 
-      <div class="invite-box">
-        <label for="inviteLinkInput" class="invite-label">친구 초대 링크 (링크를 복사해 친구에게 전달하세요)</label>
-        <div class="invite-row">
-          <input
-            type="text"
-            id="inviteLinkInput"
-            class="input-field invite-input"
-            readonly
-          />
-          <button id="copyInviteBtn" class="btn btn-primary">
-            초대 링크 복사
-          </button>
-        </div>
+      <div class="invite-box compact">
+        <span class="invite-inline-label">초대 링크</span>
+        <input type="text" id="inviteLinkInput" class="input-field invite-input" readonly />
+        <button id="copyInviteBtn" class="btn btn-primary btn-small">링크 복사</button>
       </div>
 
-      <div class="players-grid">
+      <!-- 양 팀 매치업 보드 -->
+      <div class="players-grid matchday-vs">
         <div id="player1Card" class="player-card">
           <div class="player-card-header">
-            <span class="player-title">PLAYER 1 (HOME)</span>
+            <span class="player-title">PLAYER 1 · HOME</span>
             <span id="p1MeTag" class="me-tag hidden">나 (ME)</span>
           </div>
-          <div class="status-row">
-            <span id="p1ConnDot" class="status-dot offline"></span>
-            <span id="p1ConnText" class="status-text">접속 대기 중</span>
+
+          <div class="team-showcase">
+            <span id="p1Flag" class="flag-chip flag-lg flag-KOR"></span>
+            <div class="team-showcase-text">
+              <div class="team-name-line">
+                <strong id="p1TeamName" class="showcase-team-name">대한민국</strong>
+                <span id="p1KitSwatch" class="kit-dot" title="홈 유니폼"></span>
+              </div>
+              <span id="p1TeamTag" class="showcase-team-tag">고속 역습 · 활동량</span>
+            </div>
           </div>
-          <div id="p1ReadyBadge" class="ready-badge not-ready">준비 대기</div>
+
+          <div id="p1TeamStats" class="team-mini-stats"></div>
+
+          <div class="player-card-footer">
+            <div class="status-row">
+              <span id="p1ConnDot" class="status-dot offline"></span>
+              <span id="p1ConnText" class="status-text">접속 대기 중</span>
+            </div>
+            <div id="p1ReadyBadge" class="ready-badge not-ready">준비 대기</div>
+          </div>
         </div>
 
-        <div class="vs-divider">VS</div>
+        <div class="vs-divider">
+          <span>VS</span>
+        </div>
 
         <div id="player2Card" class="player-card">
           <div class="player-card-header">
-            <span class="player-title">PLAYER 2 (AWAY)</span>
+            <span class="player-title">PLAYER 2 · AWAY</span>
             <span id="p2MeTag" class="me-tag hidden">나 (ME)</span>
           </div>
-          <div class="status-row">
-            <span id="p2ConnDot" class="status-dot offline"></span>
-            <span id="p2ConnText" class="status-text">상대방 입장 대기 중...</span>
+
+          <div class="team-showcase">
+            <span id="p2Flag" class="flag-chip flag-lg flag-FRA"></span>
+            <div class="team-showcase-text">
+              <div class="team-name-line">
+                <strong id="p2TeamName" class="showcase-team-name">프랑스</strong>
+                <span id="p2KitSwatch" class="kit-dot" title="원정 유니폼"></span>
+                <span id="p2AwayKitTag" class="away-kit-tag hidden">원정 킷</span>
+              </div>
+              <span id="p2TeamTag" class="showcase-team-tag">스피드 · 피지컬</span>
+            </div>
           </div>
-          <div id="p2ReadyBadge" class="ready-badge not-ready">준비 대기</div>
+
+          <div id="p2TeamStats" class="team-mini-stats"></div>
+
+          <div class="player-card-footer">
+            <div class="status-row">
+              <span id="p2ConnDot" class="status-dot offline"></span>
+              <span id="p2ConnText" class="status-text">상대방 입장 대기 중...</span>
+            </div>
+            <div id="p2ReadyBadge" class="ready-badge not-ready">준비 대기</div>
+          </div>
         </div>
       </div>
 
+      <div id="sameTeamNotice" class="same-team-notice hidden">
+        같은 국가를 선택해 PLAYER 2(AWAY)가 자동으로 원정(세컨드) 유니폼을 착용합니다.
+      </div>
+
+      <!-- 6개국 국가대표 선택 그리드 -->
+      <div class="team-selector-section">
+        <div class="team-selector-header">
+          <h3>국가대표 팀 선택</h3>
+          <span id="mySelectedTeamLabel" class="selected-team-pill">내 팀: 대한민국</span>
+        </div>
+        <div id="teamGrid" class="team-grid"></div>
+      </div>
+
       <div class="room-actions">
-        <button id="toggleReadyBtn" class="btn btn-ready btn-large">
-          준비 완료
-        </button>
-        <button id="startMatchBtn" class="btn btn-start btn-large" disabled>
-          경기 시작
-        </button>
+        <button id="toggleReadyBtn" class="btn btn-ready btn-large">준비 완료</button>
+        <button id="startMatchBtn" class="btn btn-start btn-large" disabled>경기 시작</button>
       </div>
       <p id="startHintText" class="hint-text">
         PLAYER 1과 PLAYER 2가 모두 접속하고 '준비 완료'를 누르면 경기 시작 버튼이 활성화됩니다.
       </p>
     </section>
 
-    <!-- 화면 3: 2D Canvas 7대7 경기장 화면 -->
+    <!-- 화면 3: 2D Canvas 7대7 경기장 -->
     <section id="matchView" class="match-shell hidden">
       <div class="scoreboard-bar">
         <div class="team-box home">
-          <span class="team-kit-swatch home-swatch"></span>
+          <span id="hudHomeFlag" class="flag-chip hidden"></span>
+          <span id="hudHomeSwatch" class="team-kit-swatch home-swatch"></span>
           <strong id="hudHomeName">HOME TEAM</strong>
           <span id="hudHomeScore" class="score-num">0</span>
         </div>
@@ -154,22 +190,20 @@
         <div class="team-box away">
           <span id="hudAwayScore" class="score-num">0</span>
           <strong id="hudAwayName">AWAY TEAM</strong>
-          <span class="team-kit-swatch away-swatch"></span>
+          <span id="hudAwaySwatch" class="team-kit-swatch away-swatch"></span>
+          <span id="hudAwayFlag" class="flag-chip hidden"></span>
         </div>
       </div>
 
       <div id="canvasWrapper" class="canvas-wrapper">
         <canvas id="pitchCanvas"></canvas>
 
-        <!-- 세트피스 진행 안내 배지 -->
         <div id="setPieceBadge" class="set-piece-badge hidden">
           스로인 · 방향키 조준 후 S/W/A/D
         </div>
 
-        <!-- 골 / 선방 / 후반 시작 / 경기 종료 중앙 안내 배너 -->
         <div id="matchBannerOverlay" class="match-banner-overlay hidden">GOAL!!</div>
 
-        <!-- 패스·슈팅 힘 게이지 -->
         <div id="chargeGaugeBox" class="charge-gauge-box hidden">
           <span id="chargeLabel" class="charge-label">SHOOT</span>
           <div class="charge-track">
@@ -177,12 +211,11 @@
           </div>
         </div>
 
-        <!-- 하단 중계 스타일 미니맵(레이더) -->
         <div id="minimapContainer" class="minimap-container">
           <canvas id="minimapCanvas"></canvas>
         </div>
 
-        <!-- 경기 종료 결과창 & 바로 재경기 오버레이 -->
+        <!-- 경기 종료 결과창 -->
         <div id="resultOverlay" class="result-overlay hidden">
           <div class="result-card">
             <span id="resultSubtitle" class="result-subtitle">FULL TIME</span>
@@ -190,7 +223,8 @@
 
             <div class="result-scoreboard">
               <div class="result-team home">
-                <span class="result-swatch home-swatch"></span>
+                <span id="resultHomeFlag" class="flag-chip hidden"></span>
+                <span id="resultHomeSwatch" class="result-swatch home-swatch"></span>
                 <strong id="resultHomeName">HOME TEAM</strong>
               </div>
               <div class="result-score-box">
@@ -200,7 +234,8 @@
               </div>
               <div class="result-team away">
                 <strong id="resultAwayName">AWAY TEAM</strong>
-                <span class="result-swatch away-swatch"></span>
+                <span id="resultAwaySwatch" class="result-swatch away-swatch"></span>
+                <span id="resultAwayFlag" class="flag-chip hidden"></span>
               </div>
             </div>
 
@@ -259,12 +294,8 @@
             </p>
 
             <div class="result-actions">
-              <button id="rematchBtn" class="btn btn-primary btn-large">
-                바로 재경기
-              </button>
-              <button id="resultBackLobbyBtn" class="btn btn-secondary btn-large">
-                대기실로 돌아가기
-              </button>
+              <button id="rematchBtn" class="btn btn-primary btn-large">바로 재경기</button>
+              <button id="resultBackLobbyBtn" class="btn btn-secondary btn-large">대기실로 돌아가기</button>
             </div>
           </div>
         </div>
@@ -279,32 +310,22 @@
         </div>
 
         <div class="stage-controls">
-          <button id="toggleSoundBtn" class="btn btn-small btn-secondary">
-            효과음: ON
-          </button>
-          <button id="toggleMinimapBtn" class="btn btn-small btn-secondary">
-            미니맵: ON
-          </button>
-          <button id="toggleCameraModeBtn" class="btn btn-small btn-secondary">
-            카메라: 중계 시점
-          </button>
-          <button id="toggleNamesBtn" class="btn btn-small btn-ghost">
-            선수 이름: ON
-          </button>
-          <button id="backToLobbyBtn" class="btn btn-small btn-ghost">
-            대기실 복귀
-          </button>
+          <button id="toggleSoundBtn" class="btn btn-small btn-secondary">효과음: ON</button>
+          <button id="toggleMinimapBtn" class="btn btn-small btn-secondary">미니맵: ON</button>
+          <button id="toggleCameraModeBtn" class="btn btn-small btn-secondary">카메라: 중계 시점</button>
+          <button id="toggleNamesBtn" class="btn btn-small btn-ghost">선수 이름: ON</button>
+          <button id="backToLobbyBtn" class="btn btn-small btn-ghost">대기실 복귀</button>
         </div>
       </div>
     </section>
   </main>
 
   <script src="/socket.io/socket.io.js"></script>
-  <script src="/game/camera.js"></script>
-  <script src="/game/renderer.js"></script>
-  <script src="/game/input.js"></script>
-  <script src="/game/sound.js"></script>
-  <script src="/game/minimap.js"></script>
-  <script src="/client.js"></script>
+  <script src="/game/camera.js?v=8"></script>
+  <script src="/game/renderer.js?v=8"></script>
+  <script src="/game/input.js?v=8"></script>
+  <script src="/game/sound.js?v=8"></script>
+  <script src="/game/minimap.js?v=8"></script>
+  <script src="/client.js?v=8"></script>
 </body>
 </html>
