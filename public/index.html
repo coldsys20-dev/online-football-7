@@ -161,7 +161,12 @@
       <div id="canvasWrapper" class="canvas-wrapper">
         <canvas id="pitchCanvas"></canvas>
 
-        <!-- 골 / 후반 시작 / 경기 종료 중앙 안내 배너 -->
+        <!-- 세트피스 진행 안내 배지 -->
+        <div id="setPieceBadge" class="set-piece-badge hidden">
+          스로인 · 방향키 조준 후 S/W/A/D
+        </div>
+
+        <!-- 골 / 선방 / 후반 시작 / 경기 종료 중앙 안내 배너 -->
         <div id="matchBannerOverlay" class="match-banner-overlay hidden">GOAL!!</div>
 
         <!-- 패스·슈팅 힘 게이지 -->
@@ -171,6 +176,98 @@
             <div id="chargeFill" class="charge-fill"></div>
           </div>
         </div>
+
+        <!-- 하단 중계 스타일 미니맵(레이더) -->
+        <div id="minimapContainer" class="minimap-container">
+          <canvas id="minimapCanvas"></canvas>
+        </div>
+
+        <!-- 경기 종료 결과창 & 바로 재경기 오버레이 -->
+        <div id="resultOverlay" class="result-overlay hidden">
+          <div class="result-card">
+            <span id="resultSubtitle" class="result-subtitle">FULL TIME</span>
+            <h2 id="resultTitle" class="result-title">경기 종료</h2>
+
+            <div class="result-scoreboard">
+              <div class="result-team home">
+                <span class="result-swatch home-swatch"></span>
+                <strong id="resultHomeName">HOME TEAM</strong>
+              </div>
+              <div class="result-score-box">
+                <span id="resultHomeScore">0</span>
+                <span class="result-colon">:</span>
+                <span id="resultAwayScore">0</span>
+              </div>
+              <div class="result-team away">
+                <strong id="resultAwayName">AWAY TEAM</strong>
+                <span class="result-swatch away-swatch"></span>
+              </div>
+            </div>
+
+            <div class="result-stats">
+              <div class="stat-row">
+                <div class="stat-meta">
+                  <strong id="statPoss1">50%</strong>
+                  <span>점유율</span>
+                  <strong id="statPoss2">50%</strong>
+                </div>
+                <div class="stat-bar">
+                  <div id="barPoss1" class="stat-fill home" style="width: 50%;"></div>
+                  <div id="barPoss2" class="stat-fill away" style="width: 50%;"></div>
+                </div>
+              </div>
+
+              <div class="stat-row">
+                <div class="stat-meta">
+                  <strong id="statShots1">0 (0)</strong>
+                  <span>슈팅 (유효)</span>
+                  <strong id="statShots2">0 (0)</strong>
+                </div>
+                <div class="stat-bar">
+                  <div id="barShots1" class="stat-fill home" style="width: 50%;"></div>
+                  <div id="barShots2" class="stat-fill away" style="width: 50%;"></div>
+                </div>
+              </div>
+
+              <div class="stat-row">
+                <div class="stat-meta">
+                  <strong id="statPasses1">0</strong>
+                  <span>패스</span>
+                  <strong id="statPasses2">0</strong>
+                </div>
+                <div class="stat-bar">
+                  <div id="barPasses1" class="stat-fill home" style="width: 50%;"></div>
+                  <div id="barPasses2" class="stat-fill away" style="width: 50%;"></div>
+                </div>
+              </div>
+
+              <div class="stat-row">
+                <div class="stat-meta">
+                  <strong id="statTackles1">0</strong>
+                  <span>태클 성공</span>
+                  <strong id="statTackles2">0</strong>
+                </div>
+                <div class="stat-bar">
+                  <div id="barTackles1" class="stat-fill home" style="width: 50%;"></div>
+                  <div id="barTackles2" class="stat-fill away" style="width: 50%;"></div>
+                </div>
+              </div>
+            </div>
+
+            <p id="rematchStatusText" class="rematch-status-text">
+              양쪽 모두 '바로 재경기'를 누르면 대기실 없이 즉시 다음 경기가 시작됩니다.
+            </p>
+
+            <div class="result-actions">
+              <button id="rematchBtn" class="btn btn-primary btn-large">
+                바로 재경기
+              </button>
+              <button id="resultBackLobbyBtn" class="btn btn-secondary btn-large">
+                대기실로 돌아가기
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="match-bottom-bar">
@@ -178,10 +275,16 @@
           <span class="ctrl-pill">직접 조작 선수</span>
           <strong id="hudControlledPlayer">HOME #8 (MF)</strong>
           <span id="hudSideNote" class="side-note">PLAYER 1 · 홈팀</span>
-          <span class="key-guide">방향키: 이동 · E: 질주 · S: 패스/선수변경 · W: 스루 · A: 로빙/슬라이딩 · D: 슛/태클</span>
+          <span class="key-guide">방향키: 이동 · E: 질주 · S: 패스/선수변경 · W: 스루 · A: 로빙/슬라이딩 · D: 슛/태클 · Space: 돌파</span>
         </div>
 
         <div class="stage-controls">
+          <button id="toggleSoundBtn" class="btn btn-small btn-secondary">
+            효과음: ON
+          </button>
+          <button id="toggleMinimapBtn" class="btn btn-small btn-secondary">
+            미니맵: ON
+          </button>
           <button id="toggleCameraModeBtn" class="btn btn-small btn-secondary">
             카메라: 중계 시점
           </button>
@@ -200,6 +303,8 @@
   <script src="/game/camera.js"></script>
   <script src="/game/renderer.js"></script>
   <script src="/game/input.js"></script>
+  <script src="/game/sound.js"></script>
+  <script src="/game/minimap.js"></script>
   <script src="/client.js"></script>
 </body>
 </html>
