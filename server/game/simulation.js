@@ -372,42 +372,69 @@ function switchControlledPlayer(match, slot) {
   match.controlledPlayerIds[slot] = bestId;
 }
 
-// 태클 성공 판정 공통 헬퍼 (거리 + 전방 조준 각도 + 골키퍼/아군 보호)
-function tryTackleSteal(match, actor, slot, dirX, dirY, reach, minDot, stunSec) {
+// 태클 성공 판정 공통 헬퍼 (선분 스윕 + 반대발 소유자 거리 보정 + 초근접 각도 완화)
+function tryTackleSteal(match, actor, slot, dirX, dirY, reach, minDot, stunSec, prevX = actor.x, prevY = actor.y) {
   const ball = match.ball;
-  if (ball.z >= 1.25) return false;
+  if (ball.z >= 1.45) return false;
+  if (ball.lastKickerId === actor.id && (ball.lastKickerTimer || 0) > 0) return false;
   if (ball.ownerId === null && (ball.pickupCooldown || 0) > 0.08 && match.lastTouchSlot === slot) {
     return false;
-  }
-
-  const dx = ball.x - actor.x;
-  const dy = ball.y - actor.y;
-  const distToBall = Math.hypot(dx, dy);
-  if (distToBall > reach) return false;
-
-  if (distToBall > 0.95) {
-    const dot = (dx / distToBall) * dirX + (dy / distToBall) * dirY;
-    if (dot < minDot) return false;
   }
 
   const prevOwner = getPlayerById(match, ball.ownerId);
   if (prevOwner) {
     if (prevOwner.slot === slot) return false;
     if (getPlayerRole(prevOwner) === 'GK') return false;
+  }
+
+  const segBall = closestPointOnSegment(ball.x, ball.y, prevX, prevY, actor.x, actor.y);
+  const distToBall = segBall.dist;
+  let distToOwner = Infinity;
+  if (prevOwner) {
+    distToOwner = closestPointOnSegment(prevOwner.x, prevOwner.y, prevX, prevY, actor.x, actor.y).dist;
+  }
+
+  const hitByBall = distToBall <= reach;
+  const hitByOwner = prevOwner && distToOwner <= Math.max(1.28, reach - 0.35);
+  if (!hitByBall && !hitByOwner) return false;
+
+  // 초근접(공 1.35m 이내 / 상대 몸 1.28m 이내)은 각도 무관 탈취, 그 외엔 전방 반구 체크
+  const pointBlank = distToBall <= 1.35 || (prevOwner && distToOwner <= 1.28);
+  if (!pointBlank) {
+    const tx = hitByBall ? (ball.x - prevX) : (prevOwner.x - prevX);
+    const ty = hitByBall ? (ball.y - prevY) : (prevOwner.y - prevY);
+    const td = Math.hypot(tx, ty);
+    if (td > 0.05) {
+      const dot = (tx / td) * dirX + (ty / td) * dirY;
+      if (dot < minDot) return false;
+    }
+  }
+
+  if (prevOwner) {
     prevOwner.stunTimer = stunSec;
+    prevOwner.boostTimer = 0;
     match.stats[slot].tackles += 1;
   }
 
+  const pitch = match.pitch;
+  const halfL = pitch.length * 0.5;
+  const halfW = pitch.width * 0.5;
+
   ball.ownerId = actor.id;
+  ball.x = clamp(actor.x + dirX * 0.55, -halfL + 0.5, halfL - 0.5);
+  ball.y = clamp(actor.y + dirY * 0.55, -halfW + 0.5, halfW - 0.5);
+  ball.z = 0;
   ball.vx = 0;
   ball.vy = 0;
   ball.vz = 0;
   ball.spin = 0;
   ball.isShot = false;
   ball.shotFromSlot = null;
+  ball.pickupCooldown = 0;
   clearBallContactMeta(ball);
   match.lastTouchSlot = slot;
   match.controlledPlayerIds[slot] = actor.id;
+  actor.stunTimer = 0;
   actor.facing = Math.atan2(dirY, dirX);
   return true;
 }
@@ -914,26 +941,37 @@ function handlePlayerAction(match, slot, action) {
       const isSlide = action.type === 'PASS_LOB';
       const isStand = action.type === 'SKILL';
 
+      // 공이 가까이 있고 대략 그 방향으로 쫓아갈 때만 미세 조준 보정
       let txDirX = dirX;
       let txDirY = dirY;
-      if (isStand && !hasDir) {
-        const bx = ball.x - actor.x;
-        const by = ball.y - actor.y;
-        const bd = Math.hypot(bx, by);
-        if (bd > 0.05 && bd < 3.5) {
-          txDirX = bx / bd;
-          txDirY = by / bd;
+      const ballSpdNow = Math.hypot(ball.vx, ball.vy);
+      const leadScale = isSlide ? 0.14 : 0.08;
+      const leadMag = Math.min(isSlide ? 1.8 : 1.1, ballSpdNow * leadScale);
+      const leadX = ballSpdNow > 0.2 ? (ball.vx / ballSpdNow) * leadMag : 0;
+      const leadY = ballSpdNow > 0.2 ? (ball.vy / ballSpdNow) * leadMag : 0;
+      const bx = (ball.x + leadX) - actor.x;
+      const by = (ball.y + leadY) - actor.y;
+      const bd = Math.hypot(bx, by);
+      const assistRange = isSlide ? 5.2 : isStand ? 4.2 : 3.8;
+      if (bd > 0.05 && bd < assistRange) {
+        const bnx = bx / bd;
+        const bny = by / bd;
+        const aimToBallDot = bnx * dirX + bny * dirY;
+        const minAssistDot = isSlide ? 0.20 : 0.25;
+        if (!hasDir || aimToBallDot >= minAssistDot) {
+          txDirX = bnx;
+          txDirY = bny;
         }
       }
 
-      const reach = isSlide ? 1.32 : isStand ? 1.62 : 1.38;
-      const minDot = isSlide ? 0.45 : isStand ? 0.05 : 0.15;
-      const lungeSpeed = isSlide ? 11.4 : isStand ? 7.4 : 8.4;
-      const stunSec = isSlide ? 0.58 : isStand ? 0.42 : 0.38;
+      const reach = isSlide ? 1.78 : isStand ? 1.95 : 1.72;
+      const minDot = isSlide ? 0.15 : isStand ? -0.05 : 0.0;
+      const lungeSpeed = isSlide ? 12.8 : isStand ? 8.8 : 8.6;
+      const stunSec = isSlide ? 0.78 : isStand ? 0.55 : 0.48;
 
-      actor.tackleMode = isSlide ? 'SLIDE' : 'STAND';
-      actor.tackleCooldown = isSlide ? 1.48 : isStand ? 0.55 : 0.65;
-      actor.slideTimer = isSlide ? 0.46 : isStand ? 0.14 : 0.16;
+      actor.tackleMode = isSlide ? 'SLIDE' : isStand ? 'STAND' : 'POKE';
+      actor.tackleCooldown = isSlide ? 1.05 : isStand ? 0.42 : 0.48;
+      actor.slideTimer = isSlide ? 0.44 : isStand ? 0.18 : 0.16;
       actor.vx = txDirX * lungeSpeed;
       actor.vy = txDirY * lungeSpeed;
       actor.facing = Math.atan2(txDirY, txDirX);
@@ -942,8 +980,8 @@ function handlePlayerAction(match, slot, action) {
       const stole = tryTackleSteal(match, actor, slot, txDirX, txDirY, reach, minDot, stunSec);
       if (stole) {
         actor.tackleMode = null;
-        actor.slideTimer = isSlide ? 0.18 : 0.06;
-        if (isSlide) actor.tackleCooldown = 0.95;
+        actor.slideTimer = isSlide ? 0.12 : 0.04;
+        actor.tackleCooldown = isSlide ? 0.68 : isStand ? 0.32 : 0.35;
       }
     }
   }
@@ -968,12 +1006,15 @@ function resolvePlayerCollisions(match) {
       const ny = d > 0.001 ? dy / d : 0;
       const overlap = MIN_PLAYER_DIST - d;
 
+      const aTackling = Boolean(a.tackleMode);
+      const bTackling = Boolean(b.tackleMode);
+
       let wa = 0.5;
       let wb = 0.5;
       if (a.id === spTakerId || (a.id === ownerId && getPlayerRole(a) === 'GK')) { wa = 0; wb = 1; }
       else if (b.id === spTakerId || (b.id === ownerId && getPlayerRole(b) === 'GK')) { wa = 1; wb = 0; }
-      else if (a.id === ownerId) { wa = 0.35; wb = 0.65; }
-      else if (b.id === ownerId) { wa = 0.65; wb = 0.35; }
+      else if (a.id === ownerId) { wa = bTackling ? 0.5 : 0.35; wb = bTackling ? 0.5 : 0.65; }
+      else if (b.id === ownerId) { wa = aTackling ? 0.5 : 0.65; wb = aTackling ? 0.5 : 0.35; }
 
       a.x -= nx * overlap * wa;
       a.y -= ny * overlap * wa;
@@ -1363,19 +1404,28 @@ function stepMatch(match, room, dt) {
       desiredVx = 0;
       desiredVy = 0;
     } else if ((p.slideTimer || 0) > 0) {
-      p.vx *= Math.exp(-3.2 * dt);
-      p.vy *= Math.exp(-3.2 * dt);
+      const prevX = p.x;
+      const prevY = p.y;
+      const isSlide = p.tackleMode === 'SLIDE';
+      const damp = isSlide ? 2.8 : 4.2;
+      p.vx *= Math.exp(-damp * dt);
+      p.vy *= Math.exp(-damp * dt);
       p.x = clamp(p.x + p.vx * dt, -halfL - 2.0, halfL + 2.0);
       p.y = clamp(p.y + p.vy * dt, -halfW - 2.0, halfW + 2.0);
 
-      if (p.tackleMode === 'SLIDE' && ball.ownerId !== p.id && !match.setPiece) {
+      // SLIDE / STAND / POKE 전 구간 활성 탈취 판정 (관통 방지)
+      if (p.tackleMode && ball.ownerId !== p.id && !match.setPiece) {
         const spd = Math.hypot(p.vx, p.vy);
-        if (spd > 2.2) {
-          const hit = tryTackleSteal(match, p, p.slot, p.vx / spd, p.vy / spd, 1.22, 0.15, 0.56);
+        if (spd > 1.2) {
+          const activeReach = isSlide ? 1.65 : p.tackleMode === 'STAND' ? 1.75 : 1.58;
+          const activeMinDot = isSlide ? 0.0 : -0.05;
+          const activeStun = isSlide ? 0.78 : p.tackleMode === 'STAND' ? 0.55 : 0.48;
+          const hit = tryTackleSteal(match, p, p.slot, p.vx / spd, p.vy / spd, activeReach, activeMinDot, activeStun, prevX, prevY);
           if (hit) {
+            const wonMode = p.tackleMode;
             p.tackleMode = null;
-            p.slideTimer = 0.16;
-            p.tackleCooldown = 0.95;
+            p.slideTimer = wonMode === 'SLIDE' ? 0.12 : 0.04;
+            p.tackleCooldown = wonMode === 'SLIDE' ? 0.68 : wonMode === 'STAND' ? 0.32 : 0.35;
           }
         }
       }
