@@ -3,9 +3,9 @@
 const DEFAULT_SELECTED_TEAMS = { 1: 'KOR', 2: 'FRA' };
 
 const PITCH_CONFIG = {
-  length: 68,
-  width: 44,
-  goalWidth: 9
+  length: 96,
+  width: 52,
+  goalWidth: 9.8
 };
 
 const HALF_DURATION_SECONDS = 90; // 전·후반 각 90초 (총 3분)
@@ -105,15 +105,15 @@ const NATIONAL_TEAMS = {
 
 const TEAM_ORDER = ['KOR', 'BRA', 'ARG', 'FRA', 'ENG', 'JPN'];
 
-// 2-3-1 기본 포메이션 (홈팀 왼쪽 진영 기준 좌표)
+// 2-3-1 기본 포메이션 (확장 구장 96x52, 홈팀 왼쪽 진영 기준 좌표)
 const FORMATION_7V7 = [
-  { key: '1', position: 'GK', x: -30.5, y: 0 },
-  { key: '2', position: 'DF', x: -19.0, y: -9.0 },
-  { key: '3', position: 'DF', x: -19.0, y: 9.0 },
-  { key: '4', position: 'MF', x: -7.5, y: -12.5 },
-  { key: '5', position: 'MF', x: -8.0, y: 0 },
-  { key: '6', position: 'MF', x: -7.5, y: 12.5 },
-  { key: '7', position: 'FW', x: -3.2, y: 0 }
+  { key: '1', position: 'GK', x: -44.2, y: 0 },
+  { key: '2', position: 'DF', x: -28.0, y: -10.5 },
+  { key: '3', position: 'DF', x: -28.0, y: 10.5 },
+  { key: '4', position: 'MF', x: -12.5, y: -15.5 },
+  { key: '5', position: 'MF', x: -13.5, y: 0 },
+  { key: '6', position: 'MF', x: -12.5, y: 15.5 },
+  { key: '7', position: 'FW', x: -3.8, y: 0 }
 ];
 
 function getTeamByCode(code) {
