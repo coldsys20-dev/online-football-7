@@ -8,8 +8,9 @@ const POST_RADIUS = 0.18;        // 골대 기둥 반지름
 const GOAL_HEIGHT = 2.4;         // 골대 높이 (크로스바 기준)
 const GOAL_NET_DEPTH = 1.9;      // 골대 그물 깊이
 const CONTROL_DIST = 1.08;       // 일반 공 트래핑 거리 (m)
-const GK_REACH_NORMAL = 1.4;     // 골키퍼 기본 손 닿는 거리
-const GK_REACH_DIVE = 1.8;       // 골키퍼 다이빙 선방 거리
+const GK_REACH_NORMAL = 1.05;    // 골키퍼 기본 손 닿는 거리
+const GK_REACH_DIVE = 1.24;      // 골키퍼 다이빙 선방 거리
+const GK_BASE_REACTION_SEC = 0.17; // 슛 반응 기본 지연 시간 (초)
 const SET_PIECE_TIMEOUT = 4.2;   // 세트피스 자동 실행 대기 시간 (초)
 const GK_HOLD_SECONDS = 4.0;     // 골키퍼 공 보유 최대 대기 시간 (초)
 
@@ -93,6 +94,8 @@ function resetPlayerTimers(p) {
   p.skillCooldown = 0;
   p.gkCooldown = 0;
   p.gkHoldTimer = 0;
+  p.gkReactingShot = false;
+  p.gkReactTimer = 0;
 }
 
 // 득점 또는 킥오프 시 14명 선수와 공을 기본 포메이션 위치로 정렬
@@ -250,7 +253,6 @@ function tryTackleSteal(match, actor, slot, dirX, dirY, reach, minDot, stunSec) 
   const distToBall = Math.hypot(dx, dy);
   if (distToBall > reach) return false;
 
-  // 몸이 바짝 붙은 거리(0.95m 이내)가 아니면 조준 방향 안으로 찔렀을 때만 성공
   if (distToBall > 0.95) {
     const dot = (dx / distToBall) * dirX + (dy / distToBall) * dirY;
     if (dot < minDot) return false;
@@ -729,7 +731,6 @@ function handlePlayerAction(match, slot, action) {
       const isSlide = action.type === 'PASS_LOB';
       const isStand = action.type === 'SKILL';
 
-      // Space 스탠딩 태클: 방향키를 안 누르면 가까운 공 쪽으로 자동 조준
       let txDirX = dirX;
       let txDirY = dirY;
       if (isStand && !hasDir) {
@@ -852,38 +853,51 @@ function resolveGoalpostCollisions(match) {
   }
 }
 
-// 지능형 골키퍼 이동 & 슛 궤적 예측
-function computeGoalkeeperTarget(match, p, attackDir, ball) {
+// 지능형 골키퍼 이동 & 반응 지연 기반 다이빙 예측
+function computeGoalkeeperTarget(match, p, attackDir, ball, dt) {
   const halfL = match.pitch.length * 0.5;
   const goalHalfW = match.pitch.goalWidth * 0.5;
   const ownGoalX = -attackDir * halfL;
-  const standX = ownGoalX + attackDir * 2.1;
+  const standX = ownGoalX + attackDir * 1.4;
 
   const ballHeadingToGoal = ball.ownerId === null && (ball.vx * attackDir < -12.0);
-  if (ballHeadingToGoal) {
-    const distX = ownGoalX - ball.x;
-    const tHit = distX / ball.vx;
-    if (tHit > 0 && tHit < 1.15) {
-      const predY = ball.y + ball.vy * tHit;
-      if (Math.abs(predY) <= goalHalfW + 1.8) {
-        return {
-          tx: standX - attackDir * 0.5,
-          ty: clamp(predY, -goalHalfW * 0.92, goalHalfW * 0.92),
-          speed: 8.6
-        };
+  if (ballHeadingToGoal && ball.isShot) {
+    if (!p.gkReactingShot) {
+      p.gkReactingShot = true;
+      const spinPenalty = Math.min(0.12, Math.abs(ball.spin || 0) * 0.02);
+      p.gkReactTimer = GK_BASE_REACTION_SEC + spinPenalty;
+    }
+
+    if (p.gkReactTimer > 0) {
+      p.gkReactTimer = Math.max(0, p.gkReactTimer - dt);
+    } else {
+      const distX = ownGoalX - ball.x;
+      const tHit = distX / ball.vx;
+      if (tHit > 0 && tHit < 1.15) {
+        const predY = ball.y + ball.vy * tHit;
+        if (Math.abs(predY) <= goalHalfW + 1.2) {
+          return {
+            tx: standX - attackDir * 0.5,
+            ty: clamp(predY, -goalHalfW * 0.88, goalHalfW * 0.88),
+            speed: 6.8
+          };
+        }
       }
     }
+  } else {
+    p.gkReactingShot = false;
+    p.gkReactTimer = 0;
   }
 
   const ballDist = Math.hypot(ball.x - ownGoalX, ball.y);
-  const advance = clamp((28 - ballDist) * 0.14, 0, 3.2);
-  const targetX = ownGoalX + attackDir * (1.8 + advance);
-  const targetY = clamp(ball.y * 0.5, -goalHalfW * 0.58, goalHalfW * 0.58);
+  const advance = clamp((24 - ballDist) * 0.12, 0, 2.4);
+  const targetX = ownGoalX + attackDir * (1.2 + advance);
+  const targetY = clamp(ball.y * 0.46, -goalHalfW * 0.52, goalHalfW * 0.52);
 
   return {
     tx: targetX,
     ty: targetY,
-    speed: 6.2
+    speed: 5.4
   };
 }
 
@@ -1152,7 +1166,6 @@ function stepMatch(match, room, dt) {
       p.x = clamp(p.x + p.vx * dt, -halfL - 2.0, halfL + 2.0);
       p.y = clamp(p.y + p.vy * dt, -halfW - 2.0, halfW + 2.0);
 
-      // 슬라이딩 태클 진행 중 발이 공과 맞닿으면 탈취 판정
       if (p.tackleMode === 'SLIDE' && ball.ownerId !== p.id && !match.setPiece) {
         const spd = Math.hypot(p.vx, p.vy);
         if (spd > 2.2) {
@@ -1188,7 +1201,7 @@ function stepMatch(match, room, dt) {
         p.stamina = Math.min(100, p.stamina + 12 * dt);
       }
     } else if (role === 'GK') {
-      const gkGoal = computeGoalkeeperTarget(match, p, attackDir, ball);
+      const gkGoal = computeGoalkeeperTarget(match, p, attackDir, ball, dt);
       const dx = gkGoal.tx - p.x;
       const dy = gkGoal.ty - p.y;
       const dist = Math.hypot(dx, dy);
@@ -1338,7 +1351,9 @@ function stepMatch(match, room, dt) {
       if (isGk && (p.gkCooldown || 0) > 0) continue;
       if (!isGk && ball.z >= 1.35) continue;
 
-      const reach = isGk ? (ballSpeed > 15 ? GK_REACH_DIVE : GK_REACH_NORMAL) : CONTROL_DIST;
+      const reach = isGk
+        ? ((ball.isShot && ballSpeed > 18) ? GK_REACH_DIVE : GK_REACH_NORMAL)
+        : CONTROL_DIST;
       const d = Math.hypot(p.x - ball.x, p.y - ball.y);
       if (d <= reach && d < closestDist) {
         closestDist = d;
@@ -1353,14 +1368,16 @@ function stepMatch(match, room, dt) {
       if (isFastIncomingShot) {
         const attackDir = getAttackDir(match, closestPlayer.slot);
         const wideSign = ball.y >= closestPlayer.y ? 1 : -1;
-        ball.vx = attackDir * (6.5 + Math.random() * 5.0);
-        ball.vy = wideSign * (7.0 + Math.random() * 4.5);
-        ball.vz = 2.2 + Math.random() * 2.0;
+        ball.vx = attackDir * (5.5 + Math.random() * 4.5);
+        ball.vy = wideSign * (6.2 + Math.random() * 4.5);
+        ball.vz = 2.0 + Math.random() * 1.8;
         ball.spin = 0;
-        ball.pickupCooldown = 0.16;
+        ball.pickupCooldown = 0.18;
         ball.isShot = false;
         ball.shotFromSlot = null;
-        closestPlayer.gkCooldown = 0.45;
+        closestPlayer.gkCooldown = 0.62;
+        closestPlayer.gkReactingShot = false;
+        closestPlayer.gkReactTimer = 0;
         match.lastTouchSlot = closestPlayer.slot;
         showTempBanner(match, '슈퍼 세이브!!', 1.1);
         pushEvent(match, 'SAVE', closestPlayer.slot);
@@ -1382,6 +1399,8 @@ function stepMatch(match, room, dt) {
         if (isGk) {
           closestPlayer.gkHoldTimer = GK_HOLD_SECONDS;
           closestPlayer.stunTimer = 0;
+          closestPlayer.gkReactingShot = false;
+          closestPlayer.gkReactTimer = 0;
         }
       }
     }
