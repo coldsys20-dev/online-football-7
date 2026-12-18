@@ -1,4 +1,4 @@
-// 하단 중계 스타일 7대7 경량 미니맵(레이더) 모듈
+// 하단 중계 스타일 7대7 경량 미니맵(레이더) 모듈 (슬림·반투명 버전)
 (function () {
   function pickTeamColor(team, fallback) {
     if (!team) return fallback;
@@ -18,10 +18,10 @@
       if (!this.canvas) return { w: 0, h: 0 };
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const rect = this.canvas.getBoundingClientRect();
-      const cssW = Math.round(rect.width) || this.canvas.clientWidth || 240;
-      const cssH = Math.round(rect.height) || this.canvas.clientHeight || 136;
-      const targetW = Math.max(120, Math.round(cssW * dpr));
-      const targetH = Math.max(70, Math.round(cssH * dpr));
+      const cssW = Math.round(rect.width) || this.canvas.clientWidth || 154;
+      const cssH = Math.round(rect.height) || this.canvas.clientHeight || 80;
+      const targetW = Math.max(100, Math.round(cssW * dpr));
+      const targetH = Math.max(55, Math.round(cssH * dpr));
 
       if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
         this.canvas.width = targetW;
@@ -40,39 +40,39 @@
       if (this.lastBgKey === key) return;
       this.lastBgKey = key;
 
-      this.bgCanvas.width = Math.max(120, Math.round(w * dpr));
-      this.bgCanvas.height = Math.max(70, Math.round(h * dpr));
+      this.bgCanvas.width = Math.max(100, Math.round(w * dpr));
+      this.bgCanvas.height = Math.max(55, Math.round(h * dpr));
 
       const ctx = this.bgCtx;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 
-      const padX = 10;
-      const padY = 8;
+      const padX = 6;
+      const padY = 5;
       const drawW = w - padX * 2;
       const drawH = h - padY * 2;
 
-      // 반투명 다크 경기장 베이스
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+      // 뒤쪽 선수가 그대로 비치도록 옅은 반투명 베이스
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.26)';
       ctx.beginPath();
       if (ctx.roundRect) {
-        ctx.roundRect(0, 0, w, h, 8);
+        ctx.roundRect(0, 0, w, h, 7);
       } else {
         ctx.rect(0, 0, w, h);
       }
       ctx.fill();
 
-      // 잔디 영역 (미세한 줄무늬)
+      // 아주 옅은 잔디 줄무늬
       const stripes = 8;
       const stripeW = drawW / stripes;
       for (let i = 0; i < stripes; i++) {
-        ctx.fillStyle = i % 2 === 0 ? 'rgba(22, 101, 52, 0.78)' : 'rgba(21, 90, 47, 0.78)';
+        ctx.fillStyle = i % 2 === 0 ? 'rgba(22, 101, 52, 0.16)' : 'rgba(15, 75, 38, 0.16)';
         ctx.fillRect(padX + i * stripeW, padY, stripeW + 0.5, drawH);
       }
 
       // 경기장 라인
-      ctx.strokeStyle = 'rgba(241, 245, 249, 0.55)';
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(241, 245, 249, 0.45)';
+      ctx.lineWidth = 0.9;
       ctx.strokeRect(padX, padY, drawW, drawH);
 
       // 하프라인
@@ -89,9 +89,9 @@
       ctx.arc(midX, midY, circleR, 0, Math.PI * 2);
       ctx.stroke();
 
-      ctx.fillStyle = 'rgba(241, 245, 249, 0.75)';
+      ctx.fillStyle = 'rgba(241, 245, 249, 0.6)';
       ctx.beginPath();
-      ctx.arc(midX, midY, 1.5, 0, Math.PI * 2);
+      ctx.arc(midX, midY, 1.2, 0, Math.PI * 2);
       ctx.fill();
 
       // 페널티 박스 (양쪽)
@@ -101,9 +101,9 @@
       ctx.strokeRect(padX + drawW - penW, midY - penH * 0.5, penW, penH);
 
       // 골문 표시 (양쪽)
-      const goalH = Math.max(12, (pitch.goalWidth / pitch.width) * drawH);
-      const goalD = 4;
-      ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)';
+      const goalH = Math.max(9, (pitch.goalWidth / pitch.width) * drawH);
+      const goalD = 3;
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.62)';
       ctx.strokeRect(padX - goalD, midY - goalH * 0.5, goalD, goalH);
       ctx.strokeRect(padX + drawW, midY - goalH * 0.5, goalD, goalH);
     }
@@ -130,8 +130,8 @@
       ctx.clearRect(0, 0, w, h);
       ctx.drawImage(this.bgCanvas, 0, 0, w, h);
 
-      const padX = 10;
-      const padY = 8;
+      const padX = 6;
+      const padY = 5;
       const drawW = w - padX * 2;
       const drawH = h - padY * 2;
       const halfL = pitch.length * 0.5;
@@ -154,19 +154,19 @@
         const sx = toScreenX(p.x);
         const sy = toScreenY(p.y);
         const isGk = String(p.position || '').toUpperCase() === 'GK';
-        const r = isMyCtrl ? 4.8 : isGk ? 4.0 : 3.7;
+        const r = isMyCtrl ? 4.0 : isGk ? 3.3 : 3.0;
 
         if (isMyCtrl) {
           ctx.beginPath();
-          ctx.arc(sx, sy, r + 2.4, 0, Math.PI * 2);
+          ctx.arc(sx, sy, r + 2.0, 0, Math.PI * 2);
           ctx.strokeStyle = '#fde047';
-          ctx.lineWidth = 1.6;
+          ctx.lineWidth = 1.4;
           ctx.stroke();
         } else if (isOppCtrl) {
           ctx.beginPath();
-          ctx.arc(sx, sy, r + 1.5, 0, Math.PI * 2);
+          ctx.arc(sx, sy, r + 1.3, 0, Math.PI * 2);
           ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
-          ctx.lineWidth = 1;
+          ctx.lineWidth = 0.9;
           ctx.stroke();
         }
 
@@ -175,12 +175,11 @@
         ctx.fillStyle = p.slot === 1 ? homeColor : awayColor;
         ctx.fill();
 
-        ctx.lineWidth = isGk ? 1.5 : 0.9;
-        ctx.strokeStyle = isGk ? '#fbbf24' : 'rgba(15, 23, 42, 0.85)';
+        ctx.lineWidth = isGk ? 1.3 : 0.7;
+        ctx.strokeStyle = isGk ? '#fbbf24' : 'rgba(15, 23, 42, 0.6)';
         ctx.stroke();
       };
 
-      // 일반 선수 먼저 그리고 조작 선수는 맨 위에 그려 가려지지 않게 처리
       let myCtrlPlayer = null;
       let oppCtrlPlayer = null;
       for (let i = 0; i < players.length; i++) {
@@ -196,19 +195,19 @@
       if (oppCtrlPlayer) drawDot(oppCtrlPlayer, false, true);
       if (myCtrlPlayer) drawDot(myCtrlPlayer, true, false);
 
-      // 공 위치 표시 (공중볼일수록 살짝 확대)
+      // 공 위치 표시
       const ball = snapshot.ball;
       const bx = toScreenX(ball.x);
       const by = toScreenY(ball.y);
-      const heightBoost = Math.min(1.4, Math.max(0, (ball.z || 0) * 0.25));
-      const br = 2.7 + heightBoost;
+      const heightBoost = Math.min(1.1, Math.max(0, (ball.z || 0) * 0.2));
+      const br = 2.2 + heightBoost;
 
       if (snapshot.setPiece) {
-        const pulse = 5.5 + Math.sin(performance.now() * 0.008) * 1.6;
+        const pulse = 4.4 + Math.sin(performance.now() * 0.008) * 1.3;
         ctx.beginPath();
         ctx.arc(bx, by, pulse, 0, Math.PI * 2);
         ctx.strokeStyle = 'rgba(253, 224, 71, 0.8)';
-        ctx.lineWidth = 1.2;
+        ctx.lineWidth = 1.0;
         ctx.stroke();
       }
 
@@ -217,7 +216,7 @@
       ctx.fillStyle = '#ffffff';
       ctx.fill();
       ctx.strokeStyle = '#0f172a';
-      ctx.lineWidth = 1;
+      ctx.lineWidth = 0.8;
       ctx.stroke();
     }
   }
