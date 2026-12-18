@@ -3,6 +3,8 @@
 const GRAVITY = 18.0;              // 중력 가속도 (m/s^2)
 const BALL_RADIUS = 0.22;
 const PLAYER_RADIUS = 0.55;
+const BODY_COLLIDE_DIST = PLAYER_RADIUS + BALL_RADIUS + 0.08; // 물리 몸통 충돌 반경 (0.85m)
+const AERIAL_BODY_DIST = PLAYER_RADIUS + BALL_RADIUS + 0.03;  // 공중볼 머리/가슴 충돌 반경 (0.80m)
 const MIN_PLAYER_DIST = 1.12;      // 선수 간 충돌 분리 거리
 const POST_RADIUS = 0.18;          // 골대 기둥 반지름
 const GOAL_HEIGHT = 2.4;           // 골대 높이 (크로스바 기준)
@@ -21,14 +23,18 @@ function clamp(val, min, max) {
   return val < min ? min : val > max ? max : val;
 }
 
-// 고속 공 관통 방지용 점-선분 최단 거리 계산
-function distPointToSegment(px, py, x1, y1, x2, y2) {
+// 고속 공 관통 방지용 점-선분 최단 거리·위치 계산 (진행 비율 t 포함)
+function closestPointOnSegment(px, py, x1, y1, x2, y2) {
   const dx = x2 - x1;
   const dy = y2 - y1;
   const lenSq = dx * dx + dy * dy;
-  if (lenSq < 0.00001) return Math.hypot(px - x1, py - y1);
+  if (lenSq < 0.00001) {
+    return { x: x1, y: y1, dist: Math.hypot(px - x1, py - y1), t: 0 };
+  }
   const t = clamp(((px - x1) * dx + (py - y1) * dy) / lenSq, 0, 1);
-  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+  const cx = x1 + t * dx;
+  const cy = y1 + t * dy;
+  return { x: cx, y: cy, dist: Math.hypot(px - cx, py - cy), t };
 }
 
 // 목표 거리까지 잔디 마찰을 이기고 도착하는 적정 패스 초속 계산
@@ -96,6 +102,15 @@ function clearPassAssist(ball) {
   ball.passTargetTimer = 0;
 }
 
+function clearBallContactMeta(ball) {
+  if (!ball) return;
+  clearPassAssist(ball);
+  ball.lastKickerId = null;
+  ball.lastKickerTimer = 0;
+  ball.lastDeflectPlayerId = null;
+  ball.lastDeflectTimer = 0;
+}
+
 function pushEvent(match, type, slot = null) {
   ensureMatchMeta(match);
   match.eventSeq += 1;
@@ -131,6 +146,89 @@ function resetPlayerTimers(p) {
   p.gkReactTimer = 0;
 }
 
+// 공이 선수 몸/등/발에 맞았을 때 자연스럽게 튕겨 나가는 물리 처리
+function deflectBallOffPlayer(match, player, prevBx, prevBy, hitInfo, opts = {}) {
+  const ball = match.ball;
+  const spd = Math.hypot(ball.vx, ball.vy);
+  let nx = 0;
+  let ny = 0;
+
+  const px = hitInfo.x - player.x;
+  const py = hitInfo.y - player.y;
+  const pLen = Math.hypot(px, py);
+
+  if (pLen > 0.05) {
+    nx = px / pLen;
+    ny = py / pLen;
+  }
+
+  let dot = ball.vx * nx + ball.vy * ny;
+  if (spd > 0.05 && (pLen <= 0.05 || dot > -0.25 * spd)) {
+    const preX = prevBx - player.x;
+    const preY = prevBy - player.y;
+    const preLen = Math.hypot(preX, preY);
+    if (preLen > 0.05 && (ball.vx * preX + ball.vy * preY) < -0.1 * spd * preLen) {
+      nx = preX / preLen;
+      ny = preY / preLen;
+    } else {
+      nx = -ball.vx / spd;
+      ny = -ball.vy / spd;
+    }
+    dot = ball.vx * nx + ball.vy * ny;
+  } else if (spd <= 0.05 && pLen <= 0.05) {
+    nx = Math.cos(player.facing || 0);
+    ny = Math.sin(player.facing || 0);
+    dot = 0;
+  }
+
+  const restitution = opts.restitution ?? 0.44;
+  let rvx = dot < 0 ? ball.vx - (1 + restitution) * dot * nx : nx * Math.max(3.5, spd * restitution);
+  let rvy = dot < 0 ? ball.vy - (1 + restitution) * dot * ny : ny * Math.max(3.5, spd * restitution);
+
+  const scatter = opts.scatter ?? 0.24;
+  if (scatter > 0) {
+    const ang = (Math.random() - 0.5) * scatter;
+    const cosA = Math.cos(ang);
+    const sinA = Math.sin(ang);
+    const tx = rvx * cosA - rvy * sinA;
+    const ty = rvx * sinA + rvy * cosA;
+    rvx = tx;
+    rvy = ty;
+  }
+
+  const minSpd = opts.minSpeed ?? 4.5;
+  const maxSpd = opts.maxSpeed ?? 16.0;
+  const outSpd = Math.hypot(rvx, rvy);
+  const clampedSpd = clamp(outSpd, minSpd, maxSpd);
+  if (outSpd > 0.001) {
+    rvx = (rvx / outSpd) * clampedSpd;
+    rvy = (rvy / outSpd) * clampedSpd;
+  } else {
+    rvx = nx * minSpd;
+    rvy = ny * minSpd;
+  }
+
+  ball.ownerId = null;
+  ball.x = player.x + nx * (BODY_COLLIDE_DIST + 0.04);
+  ball.y = player.y + ny * (BODY_COLLIDE_DIST + 0.04);
+  ball.vx = rvx;
+  ball.vy = rvy;
+  ball.vz = Math.max(ball.vz * (opts.vzKeep ?? 0.35), opts.minVz ?? 0);
+  ball.spin *= 0.25;
+  ball.isShot = false;
+  ball.shotFromSlot = null;
+  clearPassAssist(ball);
+  ball.lastDeflectPlayerId = player.id;
+  ball.lastDeflectTimer = opts.selfCooldown ?? 0.18;
+  ball.pickupCooldown = opts.globalCooldown ?? 0.05;
+  match.lastTouchSlot = player.slot;
+
+  if (opts.banner) {
+    showTempBanner(match, opts.banner, 0.95);
+  }
+  pushEvent(match, opts.eventType || 'KICK', player.slot);
+}
+
 // 득점 또는 킥오프 시 14명 선수와 공을 기본 포메이션 위치로 정렬
 function resetPositionsForKickoff(match, kickoffSlot) {
   ensureMatchMeta(match);
@@ -159,7 +257,7 @@ function resetPositionsForKickoff(match, kickoffSlot) {
   match.ball.pickupCooldown = 0.25;
   match.ball.isShot = false;
   match.ball.shotFromSlot = null;
-  clearPassAssist(match.ball);
+  clearBallContactMeta(match.ball);
   match.lastTouchSlot = kickoffSlot;
 
   const preferredId = kickoffSlot === 1 ? 'H7' : 'A7';
@@ -307,7 +405,7 @@ function tryTackleSteal(match, actor, slot, dirX, dirY, reach, minDot, stunSec) 
   ball.spin = 0;
   ball.isShot = false;
   ball.shotFromSlot = null;
-  clearPassAssist(ball);
+  clearBallContactMeta(ball);
   match.lastTouchSlot = slot;
   match.controlledPlayerIds[slot] = actor.id;
   actor.facing = Math.atan2(dirY, dirX);
@@ -468,7 +566,7 @@ function setupSetPiece(match, type, awardedSlot, x, y) {
   ball.pickupCooldown = 0.25;
   ball.isShot = false;
   ball.shotFromSlot = null;
-  clearPassAssist(ball);
+  clearBallContactMeta(ball);
   match.lastTouchSlot = awardedSlot;
 
   match.setPiece = {
@@ -565,7 +663,7 @@ function executeSetPiece(match, sp, actionType, dirX, dirY, power) {
   }
 
   ball.ownerId = null;
-  ball.pickupCooldown = 0.16;
+  ball.pickupCooldown = 0.06;
   ball.vx = vx;
   ball.vy = vy;
   ball.vz = vz;
@@ -573,6 +671,10 @@ function executeSetPiece(match, sp, actionType, dirX, dirY, power) {
   ball.shotFromSlot = null;
   ball.passTargetId = target && getPlayerRole(target) !== 'GK' ? target.id : null;
   ball.passTargetTimer = ball.passTargetId ? 0.95 : 0;
+  ball.lastKickerId = taker ? taker.id : null;
+  ball.lastKickerTimer = taker ? 0.24 : 0;
+  ball.lastDeflectPlayerId = null;
+  ball.lastDeflectTimer = 0;
   match.lastTouchSlot = slot;
   match.stats[slot].passes += 1;
 
@@ -718,7 +820,7 @@ function handlePlayerAction(match, slot, action) {
       }
 
       ball.ownerId = null;
-      ball.pickupCooldown = 0.14;
+      ball.pickupCooldown = 0.03;
       ball.vx = kickDirX * kickSpeed;
       ball.vy = kickDirY * kickSpeed;
       ball.vz = vz;
@@ -727,6 +829,10 @@ function handlePlayerAction(match, slot, action) {
       ball.shotFromSlot = null;
       ball.passTargetId = passTarget ? passTarget.id : null;
       ball.passTargetTimer = passTarget ? 1.0 : 0;
+      ball.lastKickerId = actor.id;
+      ball.lastKickerTimer = 0.24;
+      ball.lastDeflectPlayerId = null;
+      ball.lastDeflectTimer = 0;
       match.lastTouchSlot = slot;
       match.stats[slot].passes += 1;
       actor.facing = Math.atan2(kickDirY, kickDirX);
@@ -745,14 +851,16 @@ function handlePlayerAction(match, slot, action) {
         actor.gkCooldown = 0.55;
         actor.gkHoldTimer = 0;
         ball.ownerId = null;
-        ball.pickupCooldown = 0.22;
+        ball.pickupCooldown = 0.03;
         ball.vx = pnx * puntSpeed;
         ball.vy = pny * puntSpeed;
         ball.vz = 5.0 + power * 2.8;
         ball.spin = 0;
         ball.isShot = false;
         ball.shotFromSlot = null;
-        clearPassAssist(ball);
+        clearBallContactMeta(ball);
+        ball.lastKickerId = actor.id;
+        ball.lastKickerTimer = 0.24;
         match.lastTouchSlot = slot;
         match.stats[slot].passes += 1;
         actor.facing = Math.atan2(pny, pnx);
@@ -774,14 +882,16 @@ function handlePlayerAction(match, slot, action) {
 
       const shotSpeed = 23.5 + power * 18.0;
       ball.ownerId = null;
-      ball.pickupCooldown = 0.2;
+      ball.pickupCooldown = 0.03;
       ball.vx = (dx / dist) * shotSpeed;
       ball.vy = (dy / dist) * shotSpeed;
       ball.vz = power > 0.34 ? (power - 0.24) * 5.6 : 0.35;
       ball.spin = action.z ? (targetGoalY >= 0 ? -5.8 : 5.8) : 0;
       ball.isShot = true;
       ball.shotFromSlot = slot;
-      clearPassAssist(ball);
+      clearBallContactMeta(ball);
+      ball.lastKickerId = actor.id;
+      ball.lastKickerTimer = 0.24;
       match.lastTouchSlot = slot;
       match.stats[slot].shots += 1;
       if (Math.abs(targetGoalY) <= goalHalfW * 0.98) {
@@ -909,6 +1019,8 @@ function resolveGoalpostCollisions(match) {
         ball.spin *= 0.4;
         ball.isShot = false;
         clearPassAssist(ball);
+        ball.lastDeflectPlayerId = null;
+        ball.lastDeflectTimer = 0;
         showTempBanner(match, '골대 강타!!', 1.0);
         pushEvent(match, 'POST', match.lastTouchSlot);
       }
@@ -922,6 +1034,8 @@ function resolveGoalpostCollisions(match) {
       ball.x = Math.sign(ball.x) * (halfL - BALL_RADIUS - 0.18);
       ball.isShot = false;
       clearPassAssist(ball);
+      ball.lastDeflectPlayerId = null;
+      ball.lastDeflectTimer = 0;
       showTempBanner(match, '크로스바 강타!!', 1.0);
       pushEvent(match, 'POST', match.lastTouchSlot);
     }
@@ -1178,6 +1292,14 @@ function stepMatch(match, room, dt) {
     ball.passTargetTimer = Math.max(0, ball.passTargetTimer - dt);
     if (ball.passTargetTimer === 0) ball.passTargetId = null;
   }
+  if ((ball.lastKickerTimer || 0) > 0) {
+    ball.lastKickerTimer = Math.max(0, ball.lastKickerTimer - dt);
+    if (ball.lastKickerTimer === 0) ball.lastKickerId = null;
+  }
+  if ((ball.lastDeflectTimer || 0) > 0) {
+    ball.lastDeflectTimer = Math.max(0, ball.lastDeflectTimer - dt);
+    if (ball.lastDeflectTimer === 0) ball.lastDeflectPlayerId = null;
+  }
 
   const owner = getPlayerById(match, ball.ownerId);
   if (owner && (owner.slot === 1 || owner.slot === 2)) {
@@ -1339,7 +1461,7 @@ function stepMatch(match, room, dt) {
 
   resolvePlayerCollisions(match);
 
-  // 4. 공 물리 및 골키퍼 선방·소유권 처리
+  // 4. 공 물리 및 선수 충돌 튕김·골키퍼 선방·소유권 처리
   if (match.setPiece) {
     ball.x = match.setPiece.x;
     ball.y = match.setPiece.y;
@@ -1435,35 +1557,68 @@ function stepMatch(match, room, dt) {
 
   if ((ball.pickupCooldown || 0) <= 0 && ball.z < 2.25) {
     const ballSpeed = Math.hypot(ball.vx, ball.vy);
-    let closestPlayer = null;
-    let closestDist = Infinity;
+    let hitPlayer = null;
+    let hitInfo = null;
+    let bestT = Infinity;
+    let bestDist = Infinity;
+
+    const segLenSq = (ball.x - prevBx) * (ball.x - prevBx) + (ball.y - prevBy) * (ball.y - prevBy);
 
     for (let i = 0; i < match.players.length; i++) {
       const p = match.players[i];
-      if ((p.stunTimer || 0) > 0) continue;
+      if (p.id === ball.lastKickerId && (ball.lastKickerTimer || 0) > 0) continue;
+      if (p.id === ball.lastDeflectPlayerId && (ball.lastDeflectTimer || 0) > 0) continue;
+
       const isGk = getPlayerRole(p) === 'GK';
-      if (isGk && (p.gkCooldown || 0) > 0) continue;
-      if (!isGk && ball.z >= 1.35) continue;
+      const isStunned = (p.stunTimer || 0) > 0;
+      if (isGk && (p.gkCooldown || 0) > 0 && !isStunned) continue;
+      if (!isGk && ball.z > 1.85) continue;
 
-      const isPassTarget = ball.passTargetId === p.id && (ball.passTargetTimer || 0) > 0;
-      const reach = isGk
-        ? ((ball.isShot && ballSpeed > 18) ? GK_REACH_DIVE : GK_REACH_NORMAL)
-        : (isPassTarget ? PASS_RECEIVE_DIST : CONTROL_DIST);
+      let reach = 0;
+      if (isStunned) {
+        if (ballSpeed < 4.0) continue;
+        reach = BODY_COLLIDE_DIST;
+      } else if (isGk) {
+        reach = (ball.isShot && ballSpeed > 18) ? GK_REACH_DIVE : GK_REACH_NORMAL;
+      } else if (ball.z >= 1.35) {
+        reach = AERIAL_BODY_DIST;
+      } else {
+        const isPassTarget = ball.passTargetId === p.id && (ball.passTargetTimer || 0) > 0;
+        reach = isPassTarget ? PASS_RECEIVE_DIST : CONTROL_DIST;
+      }
 
-      const d = distPointToSegment(p.x, p.y, prevBx, prevBy, ball.x, ball.y);
-      if (d <= reach && d < closestDist) {
-        closestDist = d;
-        closestPlayer = p;
+      const info = closestPointOnSegment(p.x, p.y, prevBx, prevBy, ball.x, ball.y);
+      if (info.dist > reach) continue;
+
+      // 빠른 공이 한 틱에 두 선수를 지날 때 먼저 부딪힌 선수(t가 작은 쪽) 우선 판정
+      const isEarlier = segLenSq > 0.04
+        ? (info.t + 0.12 < bestT || (Math.abs(info.t - bestT) <= 0.12 && info.dist < bestDist))
+        : (info.dist < bestDist);
+
+      if (isEarlier) {
+        bestT = info.t;
+        bestDist = info.dist;
+        hitPlayer = p;
+        hitInfo = info;
       }
     }
 
-    if (closestPlayer) {
-      const isGk = getPlayerRole(closestPlayer) === 'GK';
-      const isFastIncomingShot = isGk && ball.isShot && ball.shotFromSlot !== closestPlayer.slot && ballSpeed > 19.5;
+    if (hitPlayer) {
+      const isGk = getPlayerRole(hitPlayer) === 'GK';
+      const isStunned = (hitPlayer.stunTimer || 0) > 0;
+      const isFastIncomingShot = isGk && !isStunned && ball.isShot && ball.shotFromSlot !== hitPlayer.slot && ballSpeed > 19.5;
 
-      if (isFastIncomingShot) {
-        const attackDir = getAttackDir(match, closestPlayer.slot);
-        const wideSign = ball.y >= closestPlayer.y ? 1 : -1;
+      if (isGk && isStunned) {
+        deflectBallOffPlayer(match, hitPlayer, prevBx, prevBy, hitInfo, {
+          restitution: 0.45,
+          minSpeed: 4.5,
+          maxSpeed: 15.0,
+          minVz: 1.1,
+          scatter: 0.28
+        });
+      } else if (isFastIncomingShot) {
+        const attackDir = getAttackDir(match, hitPlayer.slot);
+        const wideSign = ball.y >= hitPlayer.y ? 1 : -1;
         ball.vx = attackDir * (5.5 + Math.random() * 4.5);
         ball.vy = wideSign * (6.2 + Math.random() * 4.5);
         ball.vz = 2.0 + Math.random() * 1.8;
@@ -1471,35 +1626,114 @@ function stepMatch(match, room, dt) {
         ball.pickupCooldown = 0.18;
         ball.isShot = false;
         ball.shotFromSlot = null;
-        clearPassAssist(ball);
-        closestPlayer.gkCooldown = 0.62;
-        closestPlayer.gkReactingShot = false;
-        closestPlayer.gkReactTimer = 0;
-        match.lastTouchSlot = closestPlayer.slot;
+        clearBallContactMeta(ball);
+        hitPlayer.gkCooldown = 0.62;
+        hitPlayer.gkReactingShot = false;
+        hitPlayer.gkReactTimer = 0;
+        match.lastTouchSlot = hitPlayer.slot;
         showTempBanner(match, '슈퍼 세이브!!', 1.1);
-        pushEvent(match, 'SAVE', closestPlayer.slot);
+        pushEvent(match, 'SAVE', hitPlayer.slot);
+      } else if (!isGk) {
+        const isPassTarget = ball.passTargetId === hitPlayer.id && (ball.passTargetTimer || 0) > 0;
+        const isOpp = match.lastTouchSlot !== null && match.lastTouchSlot !== hitPlayer.slot;
+        const faceDot = ballSpeed > 0.2
+          ? ((-ball.vx / ballSpeed) * Math.cos(hitPlayer.facing) + (-ball.vy / ballSpeed) * Math.sin(hitPlayer.facing))
+          : 1;
+
+        if (isStunned) {
+          deflectBallOffPlayer(match, hitPlayer, prevBx, prevBy, hitInfo, {
+            restitution: 0.42,
+            minSpeed: 4.0,
+            maxSpeed: 13.5,
+            minVz: 0.9,
+            scatter: 0.30
+          });
+        } else if (ball.isShot && ballSpeed >= 10.5) {
+          const isOppBlock = ball.shotFromSlot !== null && ball.shotFromSlot !== hitPlayer.slot;
+          deflectBallOffPlayer(match, hitPlayer, prevBx, prevBy, hitInfo, {
+            restitution: isOppBlock ? 0.50 : 0.42,
+            minSpeed: 5.5,
+            maxSpeed: isOppBlock ? 19.0 : 15.5,
+            minVz: 1.3 + Math.min(2.2, ballSpeed * 0.06),
+            vzKeep: 0.35,
+            scatter: 0.26,
+            banner: isOppBlock && ballSpeed >= 18.0 ? '수비 블록!!' : null
+          });
+        } else if (ball.z >= 1.35) {
+          deflectBallOffPlayer(match, hitPlayer, prevBx, prevBy, hitInfo, {
+            restitution: 0.45,
+            minSpeed: 4.5,
+            maxSpeed: 14.5,
+            minVz: 1.2,
+            vzKeep: 0.35,
+            scatter: 0.28
+          });
+        } else if (ballSpeed > 11.5 && faceDot < -0.35) {
+          deflectBallOffPlayer(match, hitPlayer, prevBx, prevBy, hitInfo, {
+            restitution: 0.36,
+            minSpeed: 4.0,
+            maxSpeed: 12.0,
+            minVz: 0.6,
+            scatter: 0.30
+          });
+        } else if (isPassTarget && ballSpeed > 20.5) {
+          deflectBallOffPlayer(match, hitPlayer, prevBx, prevBy, hitInfo, {
+            restitution: 0.26,
+            minSpeed: 3.8,
+            maxSpeed: 9.0,
+            minVz: 0.4,
+            scatter: 0.14,
+            selfCooldown: 0.14
+          });
+        } else if (!isPassTarget && isOpp && ballSpeed > 15.5) {
+          deflectBallOffPlayer(match, hitPlayer, prevBx, prevBy, hitInfo, {
+            restitution: 0.40,
+            minSpeed: 4.5,
+            maxSpeed: 13.5,
+            minVz: 0.9,
+            scatter: 0.24
+          });
+        } else if (!isPassTarget && !isOpp && ballSpeed > 16.0) {
+          deflectBallOffPlayer(match, hitPlayer, prevBx, prevBy, hitInfo, {
+            restitution: 0.38,
+            minSpeed: 4.0,
+            maxSpeed: 12.5,
+            minVz: 0.7,
+            scatter: 0.24
+          });
+        } else {
+          // 깔끔한 트래핑 (소유권 획득)
+          ball.ownerId = hitPlayer.id;
+          ball.vx = 0;
+          ball.vy = 0;
+          ball.vz = 0;
+          ball.spin = 0;
+          ball.isShot = false;
+          ball.shotFromSlot = null;
+          clearBallContactMeta(ball);
+          match.lastTouchSlot = hitPlayer.slot;
+          match.controlledPlayerIds[hitPlayer.slot] = hitPlayer.id;
+        }
       } else {
-        ball.ownerId = closestPlayer.id;
+        // GK 일반 캐치
+        ball.ownerId = hitPlayer.id;
         ball.vx = 0;
         ball.vy = 0;
         ball.vz = 0;
         ball.spin = 0;
-        if (isGk && ball.isShot && ball.shotFromSlot !== closestPlayer.slot) {
+        if (ball.isShot && ball.shotFromSlot !== hitPlayer.slot) {
           showTempBanner(match, '골키퍼 선방!', 0.9);
-          pushEvent(match, 'SAVE', closestPlayer.slot);
+          pushEvent(match, 'SAVE', hitPlayer.slot);
         }
         ball.isShot = false;
         ball.shotFromSlot = null;
-        clearPassAssist(ball);
-        match.lastTouchSlot = closestPlayer.slot;
-
-        match.controlledPlayerIds[closestPlayer.slot] = closestPlayer.id;
-        if (isGk) {
-          closestPlayer.gkHoldTimer = GK_HOLD_SECONDS;
-          closestPlayer.stunTimer = 0;
-          closestPlayer.gkReactingShot = false;
-          closestPlayer.gkReactTimer = 0;
-        }
+        clearBallContactMeta(ball);
+        match.lastTouchSlot = hitPlayer.slot;
+        match.controlledPlayerIds[hitPlayer.slot] = hitPlayer.id;
+        hitPlayer.gkHoldTimer = GK_HOLD_SECONDS;
+        hitPlayer.stunTimer = 0;
+        hitPlayer.gkReactingShot = false;
+        hitPlayer.gkReactTimer = 0;
       }
     }
   }
@@ -1516,7 +1750,7 @@ function stepMatch(match, room, dt) {
     match.pauseTimer = 2.5;
     match.goalNetActive = true;
     ball.ownerId = null;
-    clearPassAssist(ball);
+    clearBallContactMeta(ball);
     match.pendingReset = { type: 'KICKOFF', slot: concededSlot };
     pushEvent(match, 'GOAL', scoringSlot);
     return;
@@ -1531,7 +1765,7 @@ function stepMatch(match, room, dt) {
     match.pauseTimer = 2.5;
     match.goalNetActive = true;
     ball.ownerId = null;
-    clearPassAssist(ball);
+    clearBallContactMeta(ball);
     match.pendingReset = { type: 'KICKOFF', slot: concededSlot };
     pushEvent(match, 'GOAL', scoringSlot);
     return;
