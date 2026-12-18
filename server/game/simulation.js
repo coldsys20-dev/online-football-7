@@ -8,6 +8,9 @@ const POST_RADIUS = 0.18;          // 골대 기둥 반지름
 const GOAL_HEIGHT = 2.4;           // 골대 높이 (크로스바 기준)
 const GOAL_NET_DEPTH = 1.9;        // 골대 그물 깊이
 const CONTROL_DIST = 1.08;         // 일반 공 트래핑 거리 (m)
+const PASS_RECEIVE_DIST = 1.30;    // 패스 목표 선수 발 뻗기 보조 거리 (m, 자석 방지)
+const BALL_GROUND_EXP_DRAG = 0.48; // 지면 공기/속도 비례 감속
+const BALL_GROUND_ROLL_DECEL = 8.5;// 지면 잔디 마찰 감속 (빙판길 해소)
 const GK_REACH_NORMAL = 1.05;      // 골키퍼 기본 손 닿는 거리
 const GK_REACH_DIVE = 1.24;        // 골키퍼 다이빙 선방 거리
 const GK_BASE_REACTION_SEC = 0.17; // 슛 반응 기본 지연 시간 (초)
@@ -16,6 +19,22 @@ const GK_HOLD_SECONDS = 4.0;       // 골키퍼 공 보유 최대 대기 시간 
 
 function clamp(val, min, max) {
   return val < min ? min : val > max ? max : val;
+}
+
+// 고속 공 관통 방지용 점-선분 최단 거리 계산
+function distPointToSegment(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 0.00001) return Math.hypot(px - x1, py - y1);
+  const t = clamp(((px - x1) * dx + (py - y1) * dy) / lenSq, 0, 1);
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+
+// 목표 거리까지 잔디 마찰을 이기고 도착하는 적정 패스 초속 계산
+function calcGroundPassSpeed(dist, arriveSpeed, maxSpeed = 38.0) {
+  const raw = Math.sqrt(arriveSpeed * arriveSpeed + 36.4 * Math.max(0, dist));
+  return clamp(raw, 15.0, maxSpeed);
 }
 
 // 구장 크기별 페널티 박스 수치 (렌더러와 동일)
@@ -69,6 +88,12 @@ function ensureMatchMeta(match) {
   if (typeof match.tempBannerTimer !== 'number') match.tempBannerTimer = 0;
   if (typeof match.goalNetActive !== 'boolean') match.goalNetActive = false;
   if (!match.setPiece) match.setPiece = null;
+}
+
+function clearPassAssist(ball) {
+  if (!ball) return;
+  ball.passTargetId = null;
+  ball.passTargetTimer = 0;
 }
 
 function pushEvent(match, type, slot = null) {
@@ -134,6 +159,7 @@ function resetPositionsForKickoff(match, kickoffSlot) {
   match.ball.pickupCooldown = 0.25;
   match.ball.isShot = false;
   match.ball.shotFromSlot = null;
+  clearPassAssist(match.ball);
   match.lastTouchSlot = kickoffSlot;
 
   const preferredId = kickoffSlot === 1 ? 'H7' : 'A7';
@@ -198,10 +224,10 @@ function findBestPassTarget(match, passer, dirX, dirY, isThrough, allowWideBack 
     const dx = mate.x - passer.x;
     const dy = mate.y - passer.y;
     const dist = Math.hypot(dx, dy);
-    if (dist < 2.2 || dist > 60) continue;
+    if (dist < 2.2 || dist > 62) continue;
 
     const dot = (dx / dist) * nx + (dy / dist) * ny;
-    if (!allowWideBack && dot < 0.2) continue;
+    if (!allowWideBack && dot < 0.05) continue;
 
     let openBonus = 0;
     let minOppDist = Infinity;
@@ -211,12 +237,12 @@ function findBestPassTarget(match, passer, dirX, dirY, isThrough, allowWideBack 
       const od = Math.hypot(opp.x - mate.x, opp.y - mate.y);
       if (od < minOppDist) minOppDist = od;
     }
-    if (minOppDist > 4.5) openBonus = 0.45;
+    if (minOppDist > 4.5) openBonus = 0.4;
     else if (minOppDist < 2.0) openBonus = -0.35;
 
     const idealDist = isThrough ? 20 : 13;
-    const distScore = -Math.abs(dist - idealDist) * 0.04;
-    const score = dot * 2.5 + distScore + openBonus;
+    const distScore = -Math.abs(dist - idealDist) * 0.038;
+    const score = dot * 2.8 + distScore + openBonus;
 
     if (score > bestScore) {
       bestScore = score;
@@ -281,6 +307,7 @@ function tryTackleSteal(match, actor, slot, dirX, dirY, reach, minDot, stunSec) 
   ball.spin = 0;
   ball.isShot = false;
   ball.shotFromSlot = null;
+  clearPassAssist(ball);
   match.lastTouchSlot = slot;
   match.controlledPlayerIds[slot] = actor.id;
   actor.facing = Math.atan2(dirY, dirX);
@@ -441,6 +468,7 @@ function setupSetPiece(match, type, awardedSlot, x, y) {
   ball.pickupCooldown = 0.25;
   ball.isShot = false;
   ball.shotFromSlot = null;
+  clearPassAssist(ball);
   match.lastTouchSlot = awardedSlot;
 
   match.setPiece = {
@@ -484,14 +512,14 @@ function executeSetPiece(match, sp, actionType, dirX, dirY, power) {
       const dx = target.x - ball.x;
       const dy = target.y - ball.y;
       const d = Math.hypot(dx, dy) || 1;
-      const spd = clamp(d * 1.12 + 4.5, 10.5, 18.5);
+      const spd = clamp(d * 1.15 + 5.0, 12.0, 20.0);
       vx = (dx / d) * spd;
       vy = (dy / d) * spd;
       vz = 2.2 + d * 0.08;
     } else {
       const len = Math.hypot(aimX, aimY) || 1;
-      vx = (aimX / len) * 13.5;
-      vy = (aimY / len) * 13.5;
+      vx = (aimX / len) * 14.5;
+      vy = (aimY / len) * 14.5;
       vz = 2.6;
     }
     pushEvent(match, 'PASS', slot);
@@ -501,10 +529,12 @@ function executeSetPiece(match, sp, actionType, dirX, dirY, power) {
     const dx = boxX - ball.x;
     const dy = boxY - ball.y;
     const d = Math.hypot(dx, dy) || 1;
-    const spd = actionType === 'PASS_SHORT' ? 15.5 : clamp(d * 1.06 + 4.0, 14, 24);
+    const spd = actionType === 'PASS_SHORT'
+      ? calcGroundPassSpeed(d, 9.0, 28)
+      : clamp(d * 1.06 + 4.0, 14, 24);
     vx = (dx / d) * spd;
     vy = (dy / d) * spd;
-    vz = actionType === 'PASS_SHORT' ? 0.5 : 6.4 + pwr * 2.5;
+    vz = actionType === 'PASS_SHORT' ? 0.0 : 6.4 + pwr * 2.5;
     ball.spin = ball.y >= 0 ? -3.2 : 3.2;
     target = findClosestFieldPlayer(match, slot, boxX, boxY, sp.takerId);
     pushEvent(match, 'KICK', slot);
@@ -519,10 +549,10 @@ function executeSetPiece(match, sp, actionType, dirX, dirY, power) {
       const dx = target.x - ball.x;
       const dy = target.y - ball.y;
       const d = Math.hypot(dx, dy) || 1;
-      const spd = clamp(d * 1.18 + 3.8, 13, 25);
+      const spd = calcGroundPassSpeed(d, 9.5, 34);
       vx = (dx / d) * spd;
       vy = (dy / d) * spd;
-      vz = 1.6;
+      vz = 0.0;
     } else {
       const len = Math.hypot(aimX, aimY) || 1;
       const spd = 22 + pwr * 9;
@@ -535,12 +565,14 @@ function executeSetPiece(match, sp, actionType, dirX, dirY, power) {
   }
 
   ball.ownerId = null;
-  ball.pickupCooldown = 0.22;
+  ball.pickupCooldown = 0.16;
   ball.vx = vx;
   ball.vy = vy;
   ball.vz = vz;
   ball.isShot = false;
   ball.shotFromSlot = null;
+  ball.passTargetId = target && getPlayerRole(target) !== 'GK' ? target.id : null;
+  ball.passTargetTimer = ball.passTargetId ? 0.95 : 0;
   match.lastTouchSlot = slot;
   match.stats[slot].passes += 1;
 
@@ -620,9 +652,10 @@ function handlePlayerAction(match, slot, action) {
 
       let kickDirX = dirX;
       let kickDirY = dirY;
-      let kickSpeed = (action.z ? 20.5 : 15.8) + power * 13;
+      let kickSpeed = (action.z ? 23.0 : 19.0) + power * 15.0;
       let vz = isLob ? 5.2 + power * 4.0 : 0;
       let spin = 0;
+      let passTarget = null;
 
       if (isCrossZone) {
         const crossX = oppGoalX - attackDir * (7.2 + power * 3.0);
@@ -636,21 +669,31 @@ function handlePlayerAction(match, slot, action) {
         vz = 5.8 + power * 3.0;
         spin = Math.sign(actor.y) * -2.8;
 
-        const boxRunner = findClosestFieldPlayer(match, slot, crossX, crossY, actor.id);
-        if (boxRunner) match.controlledPlayerIds[slot] = boxRunner.id;
+        passTarget = findClosestFieldPlayer(match, slot, crossX, crossY, actor.id);
+        if (passTarget) match.controlledPlayerIds[slot] = passTarget.id;
       } else {
-        const target = findBestPassTarget(match, actor, dirX, dirY, isThrough, isGkDist);
-        if (target) {
-          const leadDist = isThrough ? 6.8 + power * 4.8 : 1.5;
-          const tx = clamp(target.x + attackDir * leadDist, -halfL + 1.5, halfL - 1.5);
-          const ty = clamp(target.y + (target.vy || 0) * 0.25, -match.pitch.width * 0.48, match.pitch.width * 0.48);
+        passTarget = findBestPassTarget(match, actor, dirX, dirY, isThrough, isGkDist);
+        if (passTarget) {
+          const rawDist = Math.hypot(passTarget.x - ball.x, passTarget.y - ball.y);
+          const estTime = clamp(rawDist / 23.0, 0.22, 0.95);
+          const leadX = (passTarget.vx || 0) * estTime * 0.65 + (isThrough ? attackDir * (5.0 + power * 4.2) : 0);
+          const leadY = (passTarget.vy || 0) * estTime * 0.65;
+          const tx = clamp(passTarget.x + leadX, -halfL + 1.5, halfL - 1.5);
+          const ty = clamp(passTarget.y + leadY, -match.pitch.width * 0.48, match.pitch.width * 0.48);
           const dx = tx - ball.x;
           const dy = ty - ball.y;
           const dist = Math.hypot(dx, dy) || 1;
           kickDirX = dx / dist;
           kickDirY = dy / dist;
-          kickSpeed = clamp(dist * 1.16 + (action.z ? 6.0 : 3.2), 12.5, 31);
-          match.controlledPlayerIds[slot] = target.id;
+
+          if (isLob) {
+            kickSpeed = clamp(dist * 1.05 + 5.0, 14.0, 29.0);
+          } else {
+            const arriveSpd = (action.z ? 12.2 : (isThrough ? 9.8 : 8.8)) + power * 3.2;
+            kickSpeed = calcGroundPassSpeed(dist, arriveSpd, action.z ? 39.5 : 37.5);
+          }
+
+          match.controlledPlayerIds[slot] = passTarget.id;
         } else if (isGkDist) {
           const safeX = dirX * attackDir > 0.1 ? dirX : attackDir * 0.85;
           const safeLen = Math.hypot(safeX, dirY) || 1;
@@ -658,8 +701,10 @@ function handlePlayerAction(match, slot, action) {
           kickDirY = dirY / safeLen;
           kickSpeed = 22 + power * 9;
           vz = 4.8 + power * 2.2;
-          const nearestOutfield = findClosestFieldPlayer(match, slot, ball.x + kickDirX * 22, ball.y + kickDirY * 22, actor.id);
-          if (nearestOutfield) match.controlledPlayerIds[slot] = nearestOutfield.id;
+          passTarget = findClosestFieldPlayer(match, slot, ball.x + kickDirX * 22, ball.y + kickDirY * 22, actor.id);
+          if (passTarget) match.controlledPlayerIds[slot] = passTarget.id;
+        } else {
+          kickSpeed = clamp(kickSpeed, 18.0, 36.0);
         }
       }
 
@@ -673,13 +718,15 @@ function handlePlayerAction(match, slot, action) {
       }
 
       ball.ownerId = null;
-      ball.pickupCooldown = 0.18;
+      ball.pickupCooldown = 0.14;
       ball.vx = kickDirX * kickSpeed;
       ball.vy = kickDirY * kickSpeed;
       ball.vz = vz;
       ball.spin = spin;
       ball.isShot = false;
       ball.shotFromSlot = null;
+      ball.passTargetId = passTarget ? passTarget.id : null;
+      ball.passTargetTimer = passTarget ? 1.0 : 0;
       match.lastTouchSlot = slot;
       match.stats[slot].passes += 1;
       actor.facing = Math.atan2(kickDirY, kickDirX);
@@ -705,6 +752,7 @@ function handlePlayerAction(match, slot, action) {
         ball.spin = 0;
         ball.isShot = false;
         ball.shotFromSlot = null;
+        clearPassAssist(ball);
         match.lastTouchSlot = slot;
         match.stats[slot].passes += 1;
         actor.facing = Math.atan2(pny, pnx);
@@ -724,7 +772,7 @@ function handlePlayerAction(match, slot, action) {
       const dy = targetGoalY - ball.y;
       const dist = Math.hypot(dx, dy) || 1;
 
-      const shotSpeed = 21.5 + power * 17.5;
+      const shotSpeed = 23.5 + power * 18.0;
       ball.ownerId = null;
       ball.pickupCooldown = 0.2;
       ball.vx = (dx / dist) * shotSpeed;
@@ -733,6 +781,7 @@ function handlePlayerAction(match, slot, action) {
       ball.spin = action.z ? (targetGoalY >= 0 ? -5.8 : 5.8) : 0;
       ball.isShot = true;
       ball.shotFromSlot = slot;
+      clearPassAssist(ball);
       match.lastTouchSlot = slot;
       match.stats[slot].shots += 1;
       if (Math.abs(targetGoalY) <= goalHalfW * 0.98) {
@@ -859,6 +908,7 @@ function resolveGoalpostCollisions(match) {
         ball.vy *= 0.78;
         ball.spin *= 0.4;
         ball.isShot = false;
+        clearPassAssist(ball);
         showTempBanner(match, '골대 강타!!', 1.0);
         pushEvent(match, 'POST', match.lastTouchSlot);
       }
@@ -871,6 +921,7 @@ function resolveGoalpostCollisions(match) {
       ball.vz = Math.abs(ball.vz) * 0.4 + 1.2;
       ball.x = Math.sign(ball.x) * (halfL - BALL_RADIUS - 0.18);
       ball.isShot = false;
+      clearPassAssist(ball);
       showTempBanner(match, '크로스바 강타!!', 1.0);
       pushEvent(match, 'POST', match.lastTouchSlot);
     }
@@ -1060,8 +1111,8 @@ function stepMatch(match, room, dt) {
     if (match.goalNetActive) {
       ball.x += ball.vx * dt;
       ball.y += ball.vy * dt;
-      ball.vx *= Math.exp(-3.8 * dt);
-      ball.vy *= Math.exp(-3.8 * dt);
+      ball.vx *= Math.exp(-4.2 * dt);
+      ball.vy *= Math.exp(-4.2 * dt);
       ball.x = clamp(ball.x, -halfL - GOAL_NET_DEPTH, halfL + GOAL_NET_DEPTH);
       ball.y = clamp(ball.y, -goalHalfW + 0.18, goalHalfW - 0.18);
       if (ball.z > 0 || ball.vz !== 0) {
@@ -1070,8 +1121,8 @@ function stepMatch(match, room, dt) {
         if (ball.z <= 0) { ball.z = 0; ball.vz = 0; }
       }
       for (let i = 0; i < match.players.length; i++) {
-        match.players[i].vx *= Math.exp(-5.0 * dt);
-        match.players[i].vy *= Math.exp(-5.0 * dt);
+        match.players[i].vx *= Math.exp(-6.0 * dt);
+        match.players[i].vy *= Math.exp(-6.0 * dt);
       }
     }
 
@@ -1122,6 +1173,10 @@ function stepMatch(match, room, dt) {
 
   if (ball.pickupCooldown > 0) {
     ball.pickupCooldown = Math.max(0, ball.pickupCooldown - dt);
+  }
+  if ((ball.passTargetTimer || 0) > 0) {
+    ball.passTargetTimer = Math.max(0, ball.passTargetTimer - dt);
+    if (ball.passTargetTimer === 0) ball.passTargetId = null;
   }
 
   const owner = getPlayerById(match, ball.ownerId);
@@ -1253,8 +1308,10 @@ function stepMatch(match, room, dt) {
       p.stamina = Math.min(100, p.stamina + 10 * dt);
     }
 
-    const accel = 15.0;
-    const blend = 1 - Math.exp(-accel * dt);
+    // 스파이크 착지 느낌: 방향 전환 가속 24, 정지 감속 30 (빙판길 해소)
+    const isStopping = Math.hypot(desiredVx, desiredVy) < 0.1;
+    const rate = isStopping ? 30.0 : 24.0;
+    const blend = 1 - Math.exp(-rate * dt);
     p.vx += (desiredVx - p.vx) * blend;
     p.vy += (desiredVy - p.vy) * blend;
 
@@ -1299,8 +1356,8 @@ function stepMatch(match, room, dt) {
     const dribbleOffset = speed > 7.8 ? 0.72 : 0.56;
     const targetBx = activeOwner.x + Math.cos(activeOwner.facing) * dribbleOffset;
     const targetBy = activeOwner.y + Math.sin(activeOwner.facing) * dribbleOffset;
-    ball.x += (targetBx - ball.x) * Math.min(1, 24 * dt);
-    ball.y += (targetBy - ball.y) * Math.min(1, 24 * dt);
+    ball.x += (targetBx - ball.x) * Math.min(1, 26 * dt);
+    ball.y += (targetBy - ball.y) * Math.min(1, 26 * dt);
     ball.z = 0;
     ball.vx = activeOwner.vx;
     ball.vy = activeOwner.vy;
@@ -1337,6 +1394,8 @@ function stepMatch(match, room, dt) {
     ball.spin *= Math.exp(-1.35 * dt);
   }
 
+  const prevBx = ball.x;
+  const prevBy = ball.y;
   ball.x += ball.vx * dt;
   ball.y += ball.vy * dt;
 
@@ -1353,13 +1412,23 @@ function stepMatch(match, room, dt) {
     }
   }
 
-  const friction = ball.z > 0 ? 0.32 : 1.42;
-  const damp = Math.exp(-friction * dt);
-  ball.vx *= damp;
-  ball.vy *= damp;
-  if (Math.hypot(ball.vx, ball.vy) < 0.08) {
-    ball.vx = 0;
-    ball.vy = 0;
+  // 공중: 공기 저항 / 지면: 잔디 마찰(초반엔 시원하게, 느려지면 묵직하게 정지)
+  if (ball.z > 0) {
+    const airDamp = Math.exp(-0.34 * dt);
+    ball.vx *= airDamp;
+    ball.vy *= airDamp;
+  } else {
+    const spd = Math.hypot(ball.vx, ball.vy);
+    if (spd > 0.08) {
+      const afterExp = spd * Math.exp(-BALL_GROUND_EXP_DRAG * dt);
+      const nextSpd = Math.max(0, afterExp - BALL_GROUND_ROLL_DECEL * dt);
+      const ratio = nextSpd / spd;
+      ball.vx *= ratio;
+      ball.vy *= ratio;
+    } else {
+      ball.vx = 0;
+      ball.vy = 0;
+    }
   }
 
   resolveGoalpostCollisions(match);
@@ -1376,10 +1445,12 @@ function stepMatch(match, room, dt) {
       if (isGk && (p.gkCooldown || 0) > 0) continue;
       if (!isGk && ball.z >= 1.35) continue;
 
+      const isPassTarget = ball.passTargetId === p.id && (ball.passTargetTimer || 0) > 0;
       const reach = isGk
         ? ((ball.isShot && ballSpeed > 18) ? GK_REACH_DIVE : GK_REACH_NORMAL)
-        : CONTROL_DIST;
-      const d = Math.hypot(p.x - ball.x, p.y - ball.y);
+        : (isPassTarget ? PASS_RECEIVE_DIST : CONTROL_DIST);
+
+      const d = distPointToSegment(p.x, p.y, prevBx, prevBy, ball.x, ball.y);
       if (d <= reach && d < closestDist) {
         closestDist = d;
         closestPlayer = p;
@@ -1400,6 +1471,7 @@ function stepMatch(match, room, dt) {
         ball.pickupCooldown = 0.18;
         ball.isShot = false;
         ball.shotFromSlot = null;
+        clearPassAssist(ball);
         closestPlayer.gkCooldown = 0.62;
         closestPlayer.gkReactingShot = false;
         closestPlayer.gkReactTimer = 0;
@@ -1418,6 +1490,7 @@ function stepMatch(match, room, dt) {
         }
         ball.isShot = false;
         ball.shotFromSlot = null;
+        clearPassAssist(ball);
         match.lastTouchSlot = closestPlayer.slot;
 
         match.controlledPlayerIds[closestPlayer.slot] = closestPlayer.id;
@@ -1443,6 +1516,7 @@ function stepMatch(match, room, dt) {
     match.pauseTimer = 2.5;
     match.goalNetActive = true;
     ball.ownerId = null;
+    clearPassAssist(ball);
     match.pendingReset = { type: 'KICKOFF', slot: concededSlot };
     pushEvent(match, 'GOAL', scoringSlot);
     return;
@@ -1457,6 +1531,7 @@ function stepMatch(match, room, dt) {
     match.pauseTimer = 2.5;
     match.goalNetActive = true;
     ball.ownerId = null;
+    clearPassAssist(ball);
     match.pendingReset = { type: 'KICKOFF', slot: concededSlot };
     pushEvent(match, 'GOAL', scoringSlot);
     return;
