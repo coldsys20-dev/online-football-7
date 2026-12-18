@@ -901,16 +901,16 @@ body {
 
 .minimap-container {
   position: absolute;
-  bottom: 10px;
+  bottom: 8px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 14;
-  width: 210px;
-  height: 108px;
-  border-radius: 10px;
+  width: 154px;
+  height: 80px;
+  border-radius: 8px;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.25);
-  background: rgba(9, 25, 17, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(9, 25, 17, 0.08);
   pointer-events: none;
 }
 
@@ -918,6 +918,7 @@ body {
   width: 100%;
   height: 100%;
   display: block;
+  opacity: 0.68;
 }
 
 /* 경기 종료 결과창 */
