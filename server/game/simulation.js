@@ -44,7 +44,7 @@ function getPlayerRole(p) {
   return 'MF';
 }
 
-// 경기 통계·이벤트·세트피스 메타데이터 초기화 (5단계 미니맵/결과창/효과음 연동용)
+// 경기 통계·이벤트·세트피스 메타데이터 초기화
 function ensureMatchMeta(match) {
   if (!match.stats) {
     match.stats = {
@@ -87,6 +87,7 @@ function resetPlayerTimers(p) {
   p.vy = 0;
   p.tackleCooldown = 0;
   p.slideTimer = 0;
+  p.tackleMode = null;
   p.stunTimer = 0;
   p.boostTimer = 0;
   p.skillCooldown = 0;
@@ -124,7 +125,6 @@ function resetPositionsForKickoff(match, kickoffSlot) {
   match.ball.shotFromSlot = null;
   match.lastTouchSlot = kickoffSlot;
 
-  // 킥오프 팀 공격수를 중앙 원 공 위치로 배치 (H7/A7 우선, 없으면 최전방 필드 선수)
   const preferredId = kickoffSlot === 1 ? 'H7' : 'A7';
   let striker = getPlayerById(match, preferredId);
   if (!striker || striker.slot !== kickoffSlot || getPlayerRole(striker) === 'GK') {
@@ -192,7 +192,6 @@ function findBestPassTarget(match, passer, dirX, dirY, isThrough, allowWideBack 
     const dot = (dx / dist) * nx + (dy / dist) * ny;
     if (!allowWideBack && dot < 0.2) continue;
 
-    // 가까운 상대 수비가 너무 붙어 있으면 감점 (빈 동료 우선)
     let openBonus = 0;
     let minOppDist = Infinity;
     for (let j = 0; j < match.players.length; j++) {
@@ -236,6 +235,46 @@ function switchControlledPlayer(match, slot) {
   }
 
   match.controlledPlayerIds[slot] = bestId;
+}
+
+// 태클 성공 판정 공통 헬퍼 (거리 + 전방 조준 각도 + 골키퍼/아군 보호)
+function tryTackleSteal(match, actor, slot, dirX, dirY, reach, minDot, stunSec) {
+  const ball = match.ball;
+  if (ball.z >= 1.25) return false;
+  if (ball.ownerId === null && (ball.pickupCooldown || 0) > 0.08 && match.lastTouchSlot === slot) {
+    return false;
+  }
+
+  const dx = ball.x - actor.x;
+  const dy = ball.y - actor.y;
+  const distToBall = Math.hypot(dx, dy);
+  if (distToBall > reach) return false;
+
+  // 몸이 바짝 붙은 거리(0.95m 이내)가 아니면 조준 방향 안으로 찔렀을 때만 성공
+  if (distToBall > 0.95) {
+    const dot = (dx / distToBall) * dirX + (dy / distToBall) * dirY;
+    if (dot < minDot) return false;
+  }
+
+  const prevOwner = getPlayerById(match, ball.ownerId);
+  if (prevOwner) {
+    if (prevOwner.slot === slot) return false;
+    if (getPlayerRole(prevOwner) === 'GK') return false;
+    prevOwner.stunTimer = stunSec;
+    match.stats[slot].tackles += 1;
+  }
+
+  ball.ownerId = actor.id;
+  ball.vx = 0;
+  ball.vy = 0;
+  ball.vz = 0;
+  ball.spin = 0;
+  ball.isShot = false;
+  ball.shotFromSlot = null;
+  match.lastTouchSlot = slot;
+  match.controlledPlayerIds[slot] = actor.id;
+  actor.facing = Math.atan2(dirY, dirX);
+  return true;
 }
 
 // 세트피스(스로인 / 코너킥 / 골킥) 배치 및 선수 정렬
@@ -495,7 +534,7 @@ function executeSetPiece(match, sp, actionType, dirX, dirY, power) {
   match.tempBannerTimer = 0;
 }
 
-// 패스 / 슈팅 / 태클 / 개인기 / 세트피스 액션 실행
+// 패스 / 슈팅 / 태클(Space 스탠딩·A 슬라이딩·D 보조) / 개인기 / 세트피스 실행
 function handlePlayerAction(match, slot, action) {
   if (!match || !action || match.pauseTimer > 0) return;
   ensureMatchMeta(match);
@@ -508,7 +547,6 @@ function handlePlayerAction(match, slot, action) {
     return;
   }
 
-  // 우리 팀 골키퍼가 공을 잡고 있으면 커서와 액션 주체를 골키퍼로 고정
   const ballOwner = getPlayerById(match, match.ball.ownerId);
   if (ballOwner && ballOwner.slot === slot && getPlayerRole(ballOwner) === 'GK') {
     match.controlledPlayerIds[slot] = ballOwner.id;
@@ -624,7 +662,6 @@ function handlePlayerAction(match, slot, action) {
     }
 
     if (action.type === 'SHOOT') {
-      // 골키퍼 D 키: 전방으로 공중 걷어내기(펀트) 후 가장 가까운 필드 선수로 커서 이동
       if (getPlayerRole(actor) === 'GK') {
         const puntX = dirX * attackDir > 0.15 ? dirX : attackDir * 0.85;
         const puntLen = Math.hypot(puntX, dirY) || 1;
@@ -686,40 +723,43 @@ function handlePlayerAction(match, slot, action) {
       return;
     }
 
-    if (action.type === 'SHOOT' || action.type === 'PASS_LOB') {
+    if (action.type === 'SKILL' || action.type === 'SHOOT' || action.type === 'PASS_LOB') {
       if ((actor.tackleCooldown || 0) > 0) return;
 
       const isSlide = action.type === 'PASS_LOB';
-      const reach = isSlide ? 1.95 : 1.4;
-      const lungeSpeed = isSlide ? 12.2 : 9.0;
+      const isStand = action.type === 'SKILL';
 
-      actor.tackleCooldown = isSlide ? 1.15 : 0.65;
-      actor.slideTimer = isSlide ? 0.38 : 0.16;
-      actor.vx = dirX * lungeSpeed;
-      actor.vy = dirY * lungeSpeed;
-      actor.facing = Math.atan2(dirY, dirX);
+      // Space 스탠딩 태클: 방향키를 안 누르면 가까운 공 쪽으로 자동 조준
+      let txDirX = dirX;
+      let txDirY = dirY;
+      if (isStand && !hasDir) {
+        const bx = ball.x - actor.x;
+        const by = ball.y - actor.y;
+        const bd = Math.hypot(bx, by);
+        if (bd > 0.05 && bd < 3.5) {
+          txDirX = bx / bd;
+          txDirY = by / bd;
+        }
+      }
+
+      const reach = isSlide ? 1.32 : isStand ? 1.62 : 1.38;
+      const minDot = isSlide ? 0.45 : isStand ? 0.05 : 0.15;
+      const lungeSpeed = isSlide ? 11.4 : isStand ? 7.4 : 8.4;
+      const stunSec = isSlide ? 0.58 : isStand ? 0.42 : 0.38;
+
+      actor.tackleMode = isSlide ? 'SLIDE' : 'STAND';
+      actor.tackleCooldown = isSlide ? 1.48 : isStand ? 0.55 : 0.65;
+      actor.slideTimer = isSlide ? 0.46 : isStand ? 0.14 : 0.16;
+      actor.vx = txDirX * lungeSpeed;
+      actor.vy = txDirY * lungeSpeed;
+      actor.facing = Math.atan2(txDirY, txDirX);
       pushEvent(match, 'TACKLE', slot);
 
-      const distToBall = Math.hypot(ball.x - actor.x, ball.y - actor.y);
-      if (distToBall <= reach && ball.z < 1.25) {
-        const prevOwner = getPlayerById(match, ball.ownerId);
-        // 골키퍼가 손으로 잡은 공은 태클로 빼앗기지 않도록 보호
-        if (prevOwner && prevOwner.slot !== slot && getPlayerRole(prevOwner) === 'GK') {
-          return;
-        }
-        if (prevOwner && prevOwner.slot !== slot) {
-          prevOwner.stunTimer = isSlide ? 0.72 : 0.42;
-          match.stats[slot].tackles += 1;
-        }
-        ball.ownerId = actor.id;
-        ball.vx = 0;
-        ball.vy = 0;
-        ball.vz = 0;
-        ball.spin = 0;
-        ball.isShot = false;
-        ball.shotFromSlot = null;
-        match.lastTouchSlot = slot;
-        match.controlledPlayerIds[slot] = actor.id;
+      const stole = tryTackleSteal(match, actor, slot, txDirX, txDirY, reach, minDot, stunSec);
+      if (stole) {
+        actor.tackleMode = null;
+        actor.slideTimer = isSlide ? 0.18 : 0.06;
+        if (isSlide) actor.tackleCooldown = 0.95;
       }
     }
   }
@@ -1049,7 +1089,6 @@ function stepMatch(match, room, dt) {
   if (owner && (owner.slot === 1 || owner.slot === 2)) {
     match.stats[owner.slot].possessionSec += dt;
     if (getPlayerRole(owner) === 'GK') {
-      // 공을 잡은 골키퍼에게 커서를 항상 고정
       match.controlledPlayerIds[owner.slot] = owner.id;
       owner.stunTimer = 0;
     }
@@ -1081,7 +1120,10 @@ function stepMatch(match, room, dt) {
     const attackDir = getAttackDir(match, p.slot);
 
     if (p.tackleCooldown > 0) p.tackleCooldown = Math.max(0, p.tackleCooldown - dt);
-    if (p.slideTimer > 0) p.slideTimer = Math.max(0, p.slideTimer - dt);
+    if (p.slideTimer > 0) {
+      p.slideTimer = Math.max(0, p.slideTimer - dt);
+      if (p.slideTimer === 0) p.tackleMode = null;
+    }
     if (p.stunTimer > 0) p.stunTimer = Math.max(0, p.stunTimer - dt);
     if (p.boostTimer > 0) p.boostTimer = Math.max(0, p.boostTimer - dt);
     if (p.skillCooldown > 0) p.skillCooldown = Math.max(0, p.skillCooldown - dt);
@@ -1109,6 +1151,19 @@ function stepMatch(match, room, dt) {
       p.vy *= Math.exp(-3.2 * dt);
       p.x = clamp(p.x + p.vx * dt, -halfL - 2.0, halfL + 2.0);
       p.y = clamp(p.y + p.vy * dt, -halfW - 2.0, halfW + 2.0);
+
+      // 슬라이딩 태클 진행 중 발이 공과 맞닿으면 탈취 판정
+      if (p.tackleMode === 'SLIDE' && ball.ownerId !== p.id && !match.setPiece) {
+        const spd = Math.hypot(p.vx, p.vy);
+        if (spd > 2.2) {
+          const hit = tryTackleSteal(match, p, p.slot, p.vx / spd, p.vy / spd, 1.22, 0.15, 0.56);
+          if (hit) {
+            p.tackleMode = null;
+            p.slideTimer = 0.16;
+            p.tackleCooldown = 0.95;
+          }
+        }
+      }
       continue;
     } else if (isControlled) {
       const moveLen = Math.hypot(slotInput.moveX, slotInput.moveY);
@@ -1170,7 +1225,6 @@ function stepMatch(match, room, dt) {
     p.x = clamp(p.x + p.vx * dt, -halfL - 2.0, halfL + 2.0);
     p.y = clamp(p.y + p.vy * dt, -halfW - 2.0, halfW + 2.0);
 
-    // 공을 잡은 골키퍼는 페널티 박스 안에서만 이동하도록 제한
     if (isGkHolding) {
       const ownGoalX = -attackDir * halfL;
       const boxMinX = attackDir > 0 ? ownGoalX + 0.8 : ownGoalX - 10.5;
@@ -1201,32 +1255,32 @@ function stepMatch(match, room, dt) {
     return;
   }
 
-  if (owner) {
-    const speed = Math.hypot(owner.vx, owner.vy);
+  const activeOwner = getPlayerById(match, ball.ownerId);
+  if (activeOwner) {
+    const speed = Math.hypot(activeOwner.vx, activeOwner.vy);
     const dribbleOffset = speed > 7.5 ? 0.72 : 0.56;
-    const targetBx = owner.x + Math.cos(owner.facing) * dribbleOffset;
-    const targetBy = owner.y + Math.sin(owner.facing) * dribbleOffset;
+    const targetBx = activeOwner.x + Math.cos(activeOwner.facing) * dribbleOffset;
+    const targetBy = activeOwner.y + Math.sin(activeOwner.facing) * dribbleOffset;
     ball.x += (targetBx - ball.x) * Math.min(1, 24 * dt);
     ball.y += (targetBy - ball.y) * Math.min(1, 24 * dt);
     ball.z = 0;
-    ball.vx = owner.vx;
-    ball.vy = owner.vy;
+    ball.vx = activeOwner.vx;
+    ball.vy = activeOwner.vy;
     ball.vz = 0;
 
-    // 골키퍼가 4초 이상 오래 들고 있으면 자동으로 전방 로빙 패스
-    if (getPlayerRole(owner) === 'GK') {
-      match.controlledPlayerIds[owner.slot] = owner.id;
-      if (typeof owner.gkHoldTimer !== 'number' || !Number.isFinite(owner.gkHoldTimer)) {
-        owner.gkHoldTimer = GK_HOLD_SECONDS;
+    if (getPlayerRole(activeOwner) === 'GK') {
+      match.controlledPlayerIds[activeOwner.slot] = activeOwner.id;
+      if (typeof activeOwner.gkHoldTimer !== 'number' || !Number.isFinite(activeOwner.gkHoldTimer)) {
+        activeOwner.gkHoldTimer = GK_HOLD_SECONDS;
       }
-      owner.gkHoldTimer -= dt;
-      if (owner.gkHoldTimer <= 0) {
-        owner.gkHoldTimer = 0;
-        const attackDir = getAttackDir(match, owner.slot);
-        handlePlayerAction(match, owner.slot, {
+      activeOwner.gkHoldTimer -= dt;
+      if (activeOwner.gkHoldTimer <= 0) {
+        activeOwner.gkHoldTimer = 0;
+        const attackDir = getAttackDir(match, activeOwner.slot);
+        handlePlayerAction(match, activeOwner.slot, {
           type: 'PASS_LOB',
           dirX: attackDir,
-          dirY: owner.y > 0 ? -0.3 : 0.3,
+          dirY: activeOwner.y > 0 ? -0.3 : 0.3,
           power: 0.6
         });
       }
@@ -1324,7 +1378,6 @@ function stepMatch(match, room, dt) {
         ball.shotFromSlot = null;
         match.lastTouchSlot = closestPlayer.slot;
 
-        // 필드 선수·골키퍼 모두 공을 잡는 즉시 커서를 소유자에게 이동
         match.controlledPlayerIds[closestPlayer.slot] = closestPlayer.id;
         if (isGk) {
           closestPlayer.gkHoldTimer = GK_HOLD_SECONDS;
